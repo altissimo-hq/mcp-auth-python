@@ -1,0 +1,77 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "altissimo-mcp-auth"
+dynamic = ["version"]
+description = "Google sign-in (OAuth 2.1) for remote MCP servers"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Lukas Karlsson", email = "karlsson@altissimo.io" }]
+requires-python = ">=3.11"
+keywords = ["mcp", "oauth", "google", "authentication"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Security",
+    "Framework :: AsyncIO",
+    "Typing :: Typed",
+]
+dependencies = [
+    "google-auth[requests]>=2.29",
+    "httpx>=0.27",
+    "mcp>=2.4,<3",
+    "pydantic>=2.8",
+    "PyJWT>=2.10",
+]
+
+[dependency-groups]
+dev = [
+    "pre-commit==4.7.0",
+    "pytest",
+    "pytest-asyncio",
+    "pytest-cov",
+    "respx",
+    "ruff==0.17.8",
+    "ty==1.5.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/altissimo-hq/mcp-auth-python"
+Issues = "https://github.com/altissimo-hq/mcp-auth-python/issues"
+Changelog = "https://github.com/altissimo-hq/mcp-auth-python/blob/main/CHANGELOG.md"
+
+[tool.hatch.version]
+path = "src/altissimo/mcp_auth/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/altissimo"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "D", "RUF100", "ERA001", "TD003"]
+ignore = ["D100", "D101", "D102", "D103", "D104", "D105", "D106", "D107"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["D"]
+
+[tool.ruff.lint.isort]
+force-single-line = true
