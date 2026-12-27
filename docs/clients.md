@@ -40,8 +40,8 @@ used at all. Checked on 2026-12-27 against version 0.1.0 (unreleased).
 | App | Custom server? | Library | Label |
 | --- | --- | --- | --- |
 | Gemini at gemini.google.com | Yes: personal accounts only, 18 or over, in the US, in English, with History on | **Gap 2** | [Confirmed][gemini-help] |
-| Gemini app on Android and iPhone | Yes, once connected at gemini.google.com | **Gap 2** | [Confirmed][gemini-help] |
-| Gemini on a computer, outside the browser | No: only the mobile app and gemini.google.com are supported | n/a | [Confirmed][gemini-help] |
+| Gemini app on Android and iPhone | Unclear: Google says yes, once connected at gemini.google.com, but [advocu's guide][advocu-gemini] says connectors don't appear in the iPhone app | **Gap 2** | Sources conflict |
+| Gemini app for macOS | Unclear: Google lists only the mobile app and gemini.google.com, but [advocu's guide][advocu-gemini] says it works once connected on the web | **Gap 2** | Sources conflict |
 | Gemini with a work or school account | No | n/a | [Confirmed][gemini-help] |
 | Antigravity desktop app (2.x) and IDE | Yes | Ready | [Confirmed][agy-mcp] |
 | `agy` CLI (1.x) | Yes | Ready | [Confirmed][agy-mcp] |
@@ -90,8 +90,8 @@ Confirmed by a registration request with a callback of that form: `/register` an
 
 - Google asks servers to allow `https://oauth-redirect.googleusercontent.com/r/*`. That is a relay shared by many
   apps, and the [security rules](../.agents/rules/mcp-oauth.md) don't allow one as a default.
-- Workaround (assumed): copy the exact callback from the server's "Rejected /register" log line into
-  `ALLOWED_REDIRECT_URIS`.
+- Workaround: when adding the server in Gemini, open **Additional settings**, copy the callback URL and add it to
+  `ALLOWED_REDIRECT_URIS` before connecting ([Reported][advocu-gemini], from this library's predecessor).
 
 ### 3. Smaller risks
 
@@ -122,10 +122,11 @@ For each client: connect, call a tool, wait for the access token to expire after
    apps and in Codex.
 4. `agy` and the Antigravity desktop app. Record the callback each one sends.
 5. Antigravity mobile through Remote Control, and whether Antigravity on the web offers any way to add the server.
-6. Gemini at gemini.google.com with a personal account, then the Android and iPhone apps. Record the callback, the
+6. Gemini at gemini.google.com with a personal account, then the Android, iPhone and macOS apps. Record the callback, the
    token authentication method it registers, and whether it keeps a changed refresh token.
 7. Gemini CLI, if a Code Assist license or paid API key is available.
 
+[advocu-gemini]: https://github.com/lukwam/advocu/blob/main/docs/how-to/mcp/gemini.md
 [agy-build]: https://antigravity.google/docs/build-mcp-servers
 [agy-forum]: https://discuss.ai.google.dev/t/antigravity-never-opens-the-oauth-sign-in-page-for-a-remote-mcp-server-registers-a-client-then-stops/199086
 [agy-forum-2]: https://discuss.ai.google.dev/t/mcp-remote-streamable-http-oauth-token-binding-broken-in-v2-26-0-hangs-indefinitely-on-startup/194956
