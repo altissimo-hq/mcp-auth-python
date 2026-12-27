@@ -1892,6 +1892,132 @@ def test_cimd_document_validation_and_fetch_limits(monkeypatch, caplog):
     assert "reason=invalid_json" in caplog.text
 
 
+@pytest.mark.parametrize(
+    ("auth_fields", "accepted"),
+    [
+        ({}, True),
+        ({"token_endpoint_auth_method": "none"}, True),
+        ({"token_endpoint_auth_methods_supported": ["private_key_jwt", "none"]}, True),
+        (
+            {
+                "token_endpoint_auth_method": "private_key_jwt",
+                "token_endpoint_auth_methods_supported": ["none", "private_key_jwt"],
+            },
+            True,
+        ),
+        ({"token_endpoint_auth_method": "private_key_jwt"}, False),
+        ({"token_endpoint_auth_method": ""}, False),
+        ({"token_endpoint_auth_methods_supported": ["private_key_jwt"]}, False),
+        (
+            {"token_endpoint_auth_method": "none", "token_endpoint_auth_methods_supported": ["private_key_jwt"]},
+            False,
+        ),
+        ({"token_endpoint_auth_methods_supported": []}, False),
+        ({"token_endpoint_auth_methods_supported": "none"}, False),
+        ({"token_endpoint_auth_methods_supported": ["none", 1]}, False),
+    ],
+)
+def test_cimd_auth_method_selection(auth_fields, accepted):
+    from altissimo.mcp_auth.provider import _validate_cimd_document
+
+    url = "https://meta.example/client.json"
+    raw = {"client_id": url, "client_name": "Client", "redirect_uris": ["http://localhost/callback"], **auth_fields}
+    document, reason = _validate_cimd_document(raw, expected_client_id=url, host="meta.example")
+
+    assert (document is not None) is accepted
+    assert reason == (None if accepted else "unsupported_auth_method")
+
+
+_CHATGPT_CIMD_URL = "https://chatgpt.com/oauth/client.json"
+_CHATGPT_CIMD_DOC = {
+    "client_id": _CHATGPT_CIMD_URL,
+    "client_uri": "https://chatgpt.com/",
+    "redirect_uris": ["https://chatgpt.com/connector_platform_oauth_redirect"],
+    "client_name": "ChatGPT",
+    "token_endpoint_auth_method": "private_key_jwt",
+    "token_endpoint_auth_methods_supported": ["none", "private_key_jwt"],
+    "grant_types": ["authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:jwt-bearer"],
+    "response_types": ["code"],
+    "token_endpoint_auth_signing_alg": "RS256",
+    "jwks_uri": "https://chatgpt.com/oauth/jwks.json",
+}
+
+
+def test_streamable_http_cimd_client_listing_several_auth_methods_is_public(monkeypatch):
+    from urllib.parse import parse_qs
+    from urllib.parse import urlparse
+
+    from starlette.testclient import TestClient
+
+    from altissimo.mcp_auth.provider import GOOGLE_TOKEN_URL
+
+    _set_google_env(monkeypatch, allowed_emails="owner@example.com")
+    monkeypatch.setenv("DEMO_MCP_CIMD", "true")
+    monkeypatch.delenv("DEMO_MCP_CIMD_ALLOWED_HOSTS", raising=False)
+    app = make_app(
+        host="0.0.0.0",
+        verify_google_id_token=lambda token, audience: {
+            "email": "owner@example.com",
+            "email_verified": True,
+            "sub": "google-sub-owner-123",
+        },
+        cimd_resolver=lambda host: ["93.184.216.34"] if host == "chatgpt.com" else [],
+        cimd_transport=httpx.MockTransport(lambda request: httpx.Response(200, json=_CHATGPT_CIMD_DOC)),
+    )
+    redirect_uri = _CHATGPT_CIMD_DOC["redirect_uris"][0]
+    verifier, challenge = _pkce_pair()
+
+    with TestClient(app, base_url=_TEST_BASE_URL, follow_redirects=False) as http:
+        auth_resp = http.get(
+            "/authorize",
+            params={
+                "response_type": "code",
+                "client_id": _CHATGPT_CIMD_URL,
+                "redirect_uri": redirect_uri,
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "resource": f"{_TEST_BASE_URL}/mcp",
+            },
+        )
+        assert auth_resp.status_code == 302, auth_resp.text
+        consent_state = parse_qs(urlparse(auth_resp.headers["location"]).query)["state"][0]
+        consent_page = http.get("/oauth/consent", params={"state": consent_state})
+        approve_resp = http.post(
+            "/oauth/consent",
+            data={
+                "state": _extract_hidden_input(consent_page.text, "state"),
+                "csrf_hash": _extract_hidden_input(consent_page.text, "csrf_hash"),
+                "decision": "approve",
+            },
+        )
+        signed_state = parse_qs(urlparse(approve_resp.headers["location"]).query)["state"][0]
+        with respx.mock:
+            respx.post(GOOGLE_TOKEN_URL).mock(return_value=httpx.Response(200, json={"id_token": "id-token"}))
+            cb_resp = http.get("/oauth/google/callback", params={"code": "google-code", "state": signed_state})
+        code_request = {
+            "grant_type": "authorization_code",
+            "code": parse_qs(urlparse(cb_resp.headers["location"]).query)["code"][0],
+            "redirect_uri": redirect_uri,
+            "client_id": _CHATGPT_CIMD_URL,
+        }
+
+        wrong_verifier = http.post("/token", data={**code_request, "code_verifier": "x" * 43})
+        assert wrong_verifier.status_code == 400
+        tokens = http.post("/token", data={**code_request, "code_verifier": verifier})
+        assert tokens.status_code == 200, tokens.text
+
+        refreshed = http.post(
+            "/token",
+            data={
+                "grant_type": "refresh_token",
+                "refresh_token": tokens.json()["refresh_token"],
+                "client_id": _CHATGPT_CIMD_URL,
+            },
+        )
+        assert refreshed.status_code == 200, refreshed.text
+        assert refreshed.json()["refresh_token"] != tokens.json()["refresh_token"]
+
+
 _CLAUDE_AI_CIMD_URL = "https://claude.ai/oauth/mcp-oauth-client-metadata"
 _CLAUDE_AI_CIMD_DOC = {
     "client_id": _CLAUDE_AI_CIMD_URL,

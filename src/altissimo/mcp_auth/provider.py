@@ -872,8 +872,16 @@ def _validate_cimd_document(raw: Any, *, expected_client_id: str, host: str) -> 
     ):
         return None, "invalid_redirect_uris"
 
-    auth_method = raw.get("token_endpoint_auth_method")
-    if auth_method is not None and auth_method != "none":
+    # The singular method is only a preference when the document also lists every method it supports.
+    auth_methods = raw.get("token_endpoint_auth_methods_supported")
+    if auth_methods is None:
+        auth_method = raw.get("token_endpoint_auth_method")
+        auth_methods = ["none" if auth_method is None else auth_method]
+    if (
+        not isinstance(auth_methods, list)
+        or not all(isinstance(m, str) for m in auth_methods)
+        or "none" not in auth_methods
+    ):
         return None, "unsupported_auth_method"
 
     raw_grants = raw.get("grant_types")
