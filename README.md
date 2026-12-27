@@ -8,7 +8,7 @@ the accounts you list get in. The code was extracted from [advocu](https://githu
 ## What it handles
 
 - Client registration by Client ID Metadata Documents (CIMD) and Dynamic Client Registration (DCR)
-- The callbacks used by Claude, ChatGPT, Antigravity, and clients that listen on localhost
+- The callbacks used by Claude, ChatGPT, Gemini, Antigravity, and clients that listen on localhost
 - A consent page for each client, before Google sign-in
 - PKCE, short-lived access tokens, and rotating refresh tokens with reuse detection
 - Refresh token storage in memory or Firestore

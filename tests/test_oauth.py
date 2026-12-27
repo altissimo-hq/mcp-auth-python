@@ -628,36 +628,36 @@ def test_streamable_http_mixed_callbacks_exact_and_boundary_matching(monkeypatch
 
     from starlette.testclient import TestClient
 
-    gemini_exact = "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-owner123"
-    gemini_other_a = "https://oauth-redirect.googleusercontent.com/a/user_bound_custom-mcp-owner123"
-    gemini_other_user = "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-other999"
+    relay_exact = "https://relay.example.com/r/owner123"
+    relay_other_a = "https://relay.example.com/a/owner123"
+    relay_other_user = "https://relay.example.com/r/other999"
 
     _set_google_env(
         monkeypatch,
         extra_prefixes="https://custom.example.com/cb",
     )
-    monkeypatch.setenv("DEMO_MCP_ALLOWED_REDIRECT_URIS", gemini_exact)
+    monkeypatch.setenv("DEMO_MCP_ALLOWED_REDIRECT_URIS", relay_exact)
     app = make_app(host="0.0.0.0")
 
     with caplog.at_level(logging.INFO, logger="altissimo.mcp_auth"):
         with TestClient(app, base_url=_TEST_BASE_URL) as http:
-            # 1. Mixed callback list (Gemini OpenAuth sending /r/, /a/, and sandbox URL) drops disallowed
+            # 1. Mixed callback list (a relay client sending /r/, /a/, and sandbox URL) drops disallowed
             #    callbacks, registers the allowed exact URL, returns reduced redirect_uris, and logs dropped URLs.
             mixed = http.post(
                 "/register",
                 headers={"User-Agent": "OpenAuth"},
                 json={
                     "client_name": "Gemini",
-                    "redirect_uris": [gemini_exact, gemini_other_a, "https://sandbox.example.com/cb"],
+                    "redirect_uris": [relay_exact, relay_other_a, "https://sandbox.example.com/cb"],
                     "token_endpoint_auth_method": "client_secret_basic",
                 },
             )
             assert mixed.status_code == 201, mixed.text
             mixed_data = mixed.json()
-            assert mixed_data["redirect_uris"] == [gemini_exact]
+            assert mixed_data["redirect_uris"] == [relay_exact]
             assert mixed_data["client_secret"]
             assert "OpenAuth" in caplog.text
-            assert gemini_other_a in caplog.text
+            assert relay_other_a in caplog.text
             assert "https://sandbox.example.com/cb" in caplog.text
             assert mixed_data["client_secret"] not in caplog.text
 
@@ -666,20 +666,20 @@ def test_streamable_http_mixed_callbacks_exact_and_boundary_matching(monkeypatch
             all_bad = http.post(
                 "/register",
                 headers={"User-Agent": "EvilClient/1.0"},
-                json={"client_name": "Bad", "redirect_uris": [gemini_other_user, "https://evil.example.com/cb"]},
+                json={"client_name": "Bad", "redirect_uris": [relay_other_user, "https://evil.example.com/cb"]},
             )
             assert all_bad.status_code == 400
             assert all_bad.json()["error"] == "invalid_redirect_uri"
             assert "EvilClient/1.0" in caplog.text
-            assert gemini_other_user in caplog.text
+            assert relay_other_user in caplog.text
 
-            # 3. Exact matching rejects path/suffix/query extensions of the per-user Gemini URL
+            # 3. Exact matching rejects path/suffix/query extensions of the per-user relay URL
             for extended_uri in (
-                f"{gemini_exact}/extra",
-                f"{gemini_exact}4",
-                f"{gemini_exact}?extra=1",
-                gemini_other_a,
-                gemini_other_user,
+                f"{relay_exact}/extra",
+                f"{relay_exact}4",
+                f"{relay_exact}?extra=1",
+                relay_other_a,
+                relay_other_user,
             ):
                 resp = http.post("/register", json={"client_name": "Ext", "redirect_uris": [extended_uri]})
                 assert resp.status_code == 400, (extended_uri, resp.text)
@@ -962,6 +962,87 @@ def test_redirect_uri_normalization_rejects_encoded_dots_and_backslashes():
         r"https://chatgpt.com\@evil.com/connector/oauth/x",
     ):
         assert is_allowed_redirect_uri(bad_uri) is False, bad_uri
+
+
+_GEMINI_CALLBACK = "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-abc123-example_com"
+
+
+def test_gemini_custom_server_callback_is_the_only_google_relay_callback_allowed():
+    from altissimo.mcp_auth.provider import is_allowed_redirect_uri
+
+    assert is_allowed_redirect_uri(_GEMINI_CALLBACK) is True
+
+    for refused in (
+        "https://oauth-redirect.googleusercontent.com",
+        "https://oauth-redirect.googleusercontent.com/r/",
+        "https://oauth-redirect.googleusercontent.com/r/attacker-project",
+        "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-",
+        "https://oauth-redirect.googleusercontent.com/r/user_bound_other-abc",
+        "https://oauth-redirect.googleusercontent.com/r/x/user_bound_custom-mcp-abc",
+        _GEMINI_CALLBACK.replace("/r/", "/a/"),
+        _GEMINI_CALLBACK.replace("oauth-redirect.", "oauth-redirect-sandbox."),
+        _GEMINI_CALLBACK.replace("oauth-redirect.", "oauth-redirect-test."),
+        _GEMINI_CALLBACK.replace("https://", "http://"),
+        _GEMINI_CALLBACK.replace(".com/", ".com.evil.example/"),
+        _GEMINI_CALLBACK.replace(".com/", ".com:8443/"),
+        _GEMINI_CALLBACK + "/extra",
+        _GEMINI_CALLBACK + "/../attacker-project",
+        _GEMINI_CALLBACK + "%2f..%2fattacker-project",
+        _GEMINI_CALLBACK + "%2fextra",
+        _GEMINI_CALLBACK + ";extra",
+        _GEMINI_CALLBACK + "?next=https://evil.example",
+        _GEMINI_CALLBACK + "#fragment",
+    ):
+        assert is_allowed_redirect_uri(refused) is False, refused
+
+
+def test_streamable_http_gemini_registration_and_consent_warning(monkeypatch):
+    from urllib.parse import parse_qs
+    from urllib.parse import urlparse
+
+    from starlette.testclient import TestClient
+
+    _set_google_env(monkeypatch, allowed_emails="owner@example.com")
+    app = make_app(host="0.0.0.0")
+    _, challenge = _pkce_pair()
+    claude_callback = "https://claude.ai/api/mcp/auth_callback"
+    relay_callbacks = [
+        _GEMINI_CALLBACK.replace("oauth-redirect.", f"oauth-redirect{environment}.").replace("/r/", path)
+        for environment in ("", "-sandbox", "-test")
+        for path in ("/r/", "/a/")
+    ]
+
+    def consent_page(http: TestClient, redirect_uris: list[str], client_name: str) -> str:
+        registered = http.post("/register", json={"client_name": client_name, "redirect_uris": redirect_uris})
+        assert registered.status_code == 201, registered.text
+        assert registered.json()["redirect_uris"] == redirect_uris[:1]
+        auth_resp = http.get(
+            "/authorize",
+            params={
+                "response_type": "code",
+                "client_id": registered.json()["client_id"],
+                "redirect_uri": redirect_uris[0],
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+            },
+        )
+        assert auth_resp.status_code == 302, auth_resp.text
+        state = parse_qs(urlparse(auth_resp.headers["location"]).query)["state"][0]
+        page = http.get("/oauth/consent", params={"state": state})
+        assert page.status_code == 200
+        return page.text
+
+    warning = "This gives Gemini access to your server."
+    with TestClient(app, base_url=_TEST_BASE_URL, follow_redirects=False) as http:
+        assert warning in consent_page(http, relay_callbacks, "Claude")
+        assert warning not in consent_page(http, [claude_callback], "Gemini")
+
+        refused = http.post(
+            "/register",
+            json={"redirect_uris": ["https://oauth-redirect.googleusercontent.com/r/attacker-project"]},
+        )
+        assert refused.status_code == 400
+        assert refused.json()["error"] == "invalid_redirect_uri"
 
 
 def test_streamable_http_google_sub_pinning(monkeypatch, caplog):

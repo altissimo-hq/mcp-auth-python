@@ -96,6 +96,11 @@ DEFAULT_ALLOWED_REDIRECT_URIS: tuple[str, ...] = (
 
 DEFAULT_ALLOWED_REDIRECT_PREFIXES: tuple[str, ...] = ("https://chatgpt.com/connector/oauth/",)
 
+# Any developer can get their own /r/<id> on this relay, so never widen this to the host or to /r/.
+_GEMINI_CALLBACK_RE = re.compile(
+    r"https://oauth-redirect\.googleusercontent\.com/r/user_bound_custom-mcp-[A-Za-z0-9._~-]+"
+)
+
 #: Carries the current HTTP request's User-Agent for safe OAuth rejection logging.
 _REQUEST_USER_AGENT: ContextVar[str] = ContextVar("_mcp_auth_request_user_agent", default="")
 
@@ -1180,6 +1185,10 @@ def _validate_redirect_prefix(prefix: str) -> str:
     raise ValueError(f"Invalid redirect prefix {prefix!r}: must use https:// (or http://localhost / http://127.0.0.1)")
 
 
+def _is_gemini_callback(uri: str) -> bool:
+    return _GEMINI_CALLBACK_RE.fullmatch(uri) is not None
+
+
 def is_allowed_redirect_uri(
     uri: str,
     extra_prefixes: Sequence[str] = (),
@@ -1197,7 +1206,7 @@ def is_allowed_redirect_uri(
     netloc = parsed.netloc.lower()
     normalized = f"{scheme}://{netloc}{parsed.path}" + (f"?{parsed.query}" if parsed.query else "")
 
-    if normalized in DEFAULT_ALLOWED_REDIRECT_URIS:
+    if normalized in DEFAULT_ALLOWED_REDIRECT_URIS or _is_gemini_callback(uri):
         return True
 
     for exact in allowed_uris:
@@ -1913,9 +1922,14 @@ class GoogleOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Re
             escaped_cimd_host = html.escape(raw_cimd_host.strip(), quote=True)
             cimd_host_html = f'    <p class="note">Verified client ID host: <code>{escaped_cimd_host}</code></p>\n'
 
-        loopback_warn_html = ""
-        if _is_loopback_http_uri(redirect_uri):
-            loopback_warn_html = (
+        callback_warn_html = ""
+        if _is_gemini_callback(redirect_uri):
+            callback_warn_html = (
+                '    <p class="warn"><strong>This gives Gemini access to your server.</strong> '
+                "Only continue if you just started this in Gemini.</p>\n"
+            )
+        elif _is_loopback_http_uri(redirect_uri):
+            callback_warn_html = (
                 '    <p class="warn"><strong>Localhost callback warning:</strong> '
                 "Any app on this computer can use this callback. Approve only if you started "
                 "this sign-in just now.</p>\n"
@@ -1956,7 +1970,7 @@ class GoogleOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Re
             f"    <p>{prompt_html}</p>\n"
             f"{cimd_host_html}"
             f'    <p class="note">Callback URL: <code>{escaped_uri}</code></p>\n'
-            f"{loopback_warn_html}"
+            f"{callback_warn_html}"
             '    <p class="note">Only approve if you personally started this connection. '
             "Next, you will sign in with Google to confirm your account.</p>\n"
             f'    <form method="post" action="{escaped_action}">\n'
