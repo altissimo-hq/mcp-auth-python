@@ -1194,6 +1194,7 @@ def is_allowed_redirect_uri(
     extra_prefixes: Sequence[str] = (),
     *,
     allowed_uris: Sequence[str] = (),
+    allow_gemini: bool = False,
 ) -> bool:
     """Return True if ``uri`` is permitted for dynamic client registration and authorization."""
     parsed = urlparse(uri)
@@ -1206,7 +1207,7 @@ def is_allowed_redirect_uri(
     netloc = parsed.netloc.lower()
     normalized = f"{scheme}://{netloc}{parsed.path}" + (f"?{parsed.query}" if parsed.query else "")
 
-    if normalized in DEFAULT_ALLOWED_REDIRECT_URIS or _is_gemini_callback(uri):
+    if normalized in DEFAULT_ALLOWED_REDIRECT_URIS or (allow_gemini and _is_gemini_callback(uri)):
         return True
 
     for exact in allowed_uris:
@@ -1292,6 +1293,7 @@ class GoogleAuthConfig:
     firestore_project: str | None = None
     firestore_database: str = DEFAULT_FIRESTORE_DATABASE
     firestore_collection: str = ""
+    allow_gemini: bool = False
 
     def __post_init__(self) -> None:
         env = self.app.env
@@ -1391,6 +1393,7 @@ class GoogleAuthConfig:
         extra_prefixes = tuple(
             _validate_redirect_prefix(p) for p in _parse_csv(source.get(var("EXTRA_REDIRECT_PREFIXES")))
         )
+        allow_gemini = _parse_bool_env(source.get(var("ALLOW_GEMINI")), default=False, name=var("ALLOW_GEMINI"))
         raw_max_days = source.get(var("MAX_SESSION_DAYS"), "").strip()
         if raw_max_days:
             try:
@@ -1446,6 +1449,7 @@ class GoogleAuthConfig:
             allowed_subs=allowed_subs,
             allowed_redirect_uris=allowed_uris,
             extra_redirect_prefixes=extra_prefixes,
+            allow_gemini=allow_gemini,
             max_session_ttl_seconds=max_session_ttl_seconds,
             cimd_enabled=cimd_enabled,
             dcr_enabled=dcr_enabled,
@@ -1548,6 +1552,7 @@ class GoogleOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Re
             uri,
             self.config.extra_redirect_prefixes,
             allowed_uris=self.config.allowed_redirect_uris,
+            allow_gemini=self.config.allow_gemini,
         )
 
     def _cookie_name(self, purpose: str) -> str:
