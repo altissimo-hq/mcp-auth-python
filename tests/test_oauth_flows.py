@@ -1106,3 +1106,27 @@ def test_identity_access_denied_error_redirects_access_denied_and_decouples_rout
     denied_events = [e for e in events if e.type == "sign_in_denied"]
     assert len(denied_events) == 1
     assert denied_events[0].reason == "Upstream account email is not verified"
+
+
+def test_rejected_dcr_logs_disallowed_relay_redirect_uris_for_operator_discovery(caplog):
+    """#28: Rejected /register logs disallowed relay URIs so operators can discover Gemini per-user URLs."""
+    relay_uris = [
+        "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-example123",
+        "https://oauth-redirect.googleusercontent.com/a/user_bound_custom-mcp-example123",
+        "https://oauth-redirect-sandbox.googleusercontent.com/r/user_bound_custom-mcp-example123",
+        "https://oauth-redirect-sandbox.googleusercontent.com/a/user_bound_custom-mcp-example123",
+        "https://oauth-redirect-test.googleusercontent.com/r/user_bound_custom-mcp-example123",
+        "https://oauth-redirect-test.googleusercontent.com/a/user_bound_custom-mcp-example123",
+    ]
+    _auth, _fake, app = _make_auth_and_app()
+    with caplog.at_level(logging.WARNING, logger="altissimo.mcp_auth"), TestClient(app, base_url=BASE_URL) as http:
+        resp = http.post(
+            "/register",
+            json={"redirect_uris": relay_uris, "token_endpoint_auth_method": "client_secret_post"},
+            headers={"User-Agent": "OpenAuth"},
+        )
+        assert resp.status_code == 400
+        assert resp.json()["error"] == "invalid_redirect_uri"
+    assert "Rejected /register: no allowed redirect_uris" in caplog.text
+    assert "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-example123" in caplog.text
+    assert "OpenAuth" in caplog.text
