@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1 (2026-12-28)
+
+- Keep previously signed DCR `client_id` JWTs resolvable when `dcr_enabled=False` (`<PREFIX>DCR=false`), so operators can close `POST /register` without breaking already-registered clients while still revoking via `signing_keys` rotation (`#25`).
+- Add provider-agnostic `IdentityAccessDeniedError(IdentityVerificationError)` (exported in `altissimo.mcp_auth.__all__`), subclass `GoogleAccessDeniedError` from it, and decouple `routes.py` from `google.py` (`#26`).
+
 ## 0.2.0 (2026-12-28)
 
 ### Breaking Changes

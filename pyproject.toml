@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "altissimo-mcp-auth"
-version = "0.2.0"
+version = "0.2.1"
 description = "OAuth 2.1 authentication layer for remote Streamable HTTP MCP servers"
 readme = "README.md"
 license = "Apache-2.0"
