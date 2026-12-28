@@ -87,7 +87,7 @@ jobs:
         with:
           enable-cache: true
       - run: uv venv --python 3.12
-      - run: uv pip install --resolution lowest-direct ".[all]" asgiref pytest pytest-asyncio pytest-cov respx
+      - run: uv pip install --resolution lowest-direct ".[all]" "asgiref>=3.8" "pytest>=8" "pytest-asyncio>=0.24" "pytest-cov>=5" "respx>=0.22"
       - run: uv run --no-sync pytest
 
   build-and-extras-isolation:
