@@ -320,3 +320,80 @@ async def test_access_policies_and_combinators():
     res_or = await either.check_sign_in(verified)
     assert res_or.allowed is True
     assert dict(res_or.extra_claims or {}) == {"k2": 2}
+
+
+async def test_oidc_jwks_cache_expires_removed_key_and_enforces_jwk_alg():
+    """#16: expired JWKS cache drops removed IdP keys and rejects JWK alg mismatch."""
+    issuer = "https://idp.example.com"
+    priv_a, jwk_a = _rsa_jwk_pair("kid-a")
+    jwk_a["alg"] = "RS256"
+    _priv_b, jwk_b = _rsa_jwk_pair("kid-b")
+    jwk_b["alg"] = "RS256"
+
+    active_jwks = [[jwk_a]]
+    jwks_fetches = [0]
+    now = [1_700_000_000.0]
+
+    def _mint(priv: Any, kid: str, alg: str = "RS256") -> str:
+        return jwt.encode(
+            {
+                "iss": issuer,
+                "sub": "u-1",
+                "aud": "cid",
+                "exp": int(now[0]) + 600,
+                "iat": int(now[0]),
+                "nonce": "n1",
+                "email": "u@example.com",
+                "email_verified": True,
+            },
+            priv,
+            algorithm=alg,
+            headers={"kid": kid},
+        )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/.well-known/openid-configuration":
+            return httpx.Response(
+                200,
+                json={
+                    "issuer": issuer,
+                    "authorization_endpoint": f"{issuer}/authorize",
+                    "token_endpoint": f"{issuer}/token",
+                    "jwks_uri": f"{issuer}/jwks.json",
+                },
+            )
+        if request.url.path == "/jwks.json":
+            jwks_fetches[0] += 1
+            return httpx.Response(
+                200,
+                headers={"cache-control": "public, max-age=600"},
+                json={"keys": active_jwks[0]},
+            )
+        if request.url.path == "/token":
+            alg = request.content.decode().split("code=")[-1].split("&")[0]
+            return httpx.Response(200, json={"id_token": _mint(priv_a, "kid-a", alg=alg)})
+        return httpx.Response(404)
+
+    provider = OIDCIdentityProvider(
+        issuer_url=issuer,
+        client_id="cid",
+        client_secret="sec",
+        allowed_algorithms=("RS256", "RS384"),
+        transport=httpx.MockTransport(handler),
+        clock=lambda: now[0],
+    )
+
+    ident = await provider.exchange_code(code="RS256", redirect_uri="https://srv.example/cb", nonce="n1")
+    assert ident.subject == "u-1"
+    assert jwks_fetches[0] == 1
+
+    # JWK alg mismatch (token signed RS384 against RS256-tagged JWK) is rejected.
+    with pytest.raises(IdentityVerificationError, match="JWK alg"):
+        await provider.exchange_code(code="RS384", redirect_uri="https://srv.example/cb", nonce="n1")
+
+    # IdP removes key A and rotates to key B; after max-age (600s), cached key A expires and is rejected.
+    active_jwks[0] = [jwk_b]
+    now[0] += 601.0
+    with pytest.raises(IdentityVerificationError, match="No matching OIDC signing key"):
+        await provider.exchange_code(code="RS256", redirect_uri="https://srv.example/cb", nonce="n1")
+    assert jwks_fetches[0] == 2

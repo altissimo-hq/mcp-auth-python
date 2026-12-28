@@ -28,6 +28,26 @@ _DISCOVERY_MAX_BYTES = 256 * 1024
 _JWKS_MAX_BYTES = 512 * 1024
 _TOKEN_MAX_BYTES = 256 * 1024
 _HTTP_TIMEOUT_SECONDS = 10.0
+_JWKS_CACHE_MIN_TTL_SECONDS = 300
+_JWKS_CACHE_DEFAULT_TTL_SECONDS = 3600
+_JWKS_CACHE_MAX_TTL_SECONDS = 86400
+
+
+def _parse_jwks_cache_ttl(cache_control: str | None, *, default_ttl: int) -> int:
+    if not cache_control:
+        return default_ttl
+    directives = [part.strip().lower() for part in cache_control.split(",") if part.strip()]
+    if any(d in ("no-store", "no-cache") for d in directives):
+        return _JWKS_CACHE_MIN_TTL_SECONDS
+    for directive in directives:
+        if directive.startswith("max-age="):
+            raw_val = directive.split("=", 1)[1].strip().strip('"')
+            try:
+                parsed = int(raw_val)
+            except ValueError:
+                return default_ttl
+            return max(_JWKS_CACHE_MIN_TTL_SECONDS, min(_JWKS_CACHE_MAX_TTL_SECONDS, parsed))
+    return default_ttl
 
 
 def _validate_oidc_url(raw: str, *, allow_loopback_http: bool, name: str) -> str:
@@ -82,6 +102,7 @@ class OIDCIdentityProvider:
         allowed_algorithms: Sequence[str] = _DEFAULT_ALLOWED_ALGS,
         clock_skew_seconds: int = 60,
         jwks_refresh_min_interval_seconds: float = 30.0,
+        jwks_cache_ttl_seconds: int = _JWKS_CACHE_DEFAULT_TTL_SECONDS,
         extra_authorize_params: Mapping[str, str] | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
         clock: Callable[[], float] | None = None,
@@ -116,6 +137,12 @@ class OIDCIdentityProvider:
             raise ValueError("clock_skew_seconds must be between 0 and 300")
         self.clock_skew_seconds = clock_skew_seconds
         self.jwks_refresh_min_interval_seconds = max(0.0, float(jwks_refresh_min_interval_seconds))
+        if not (_JWKS_CACHE_MIN_TTL_SECONDS <= jwks_cache_ttl_seconds <= _JWKS_CACHE_MAX_TTL_SECONDS):
+            raise ValueError(
+                f"jwks_cache_ttl_seconds must be between {_JWKS_CACHE_MIN_TTL_SECONDS} "
+                f"and {_JWKS_CACHE_MAX_TTL_SECONDS}"
+            )
+        self.jwks_cache_ttl_seconds = jwks_cache_ttl_seconds
         self.extra_authorize_params = dict(extra_authorize_params or {})
         self._transport = transport
         self._clock = clock or time.time
@@ -123,6 +150,7 @@ class OIDCIdentityProvider:
         self._discovery: _OIDCDiscovery | None = None
         self._jwks_keys: list[dict[str, Any]] | None = None
         self._jwks_fetched_at: float | None = None
+        self._jwks_expires_at: float | None = None
 
     @property
     def name(self) -> str:
@@ -137,8 +165,9 @@ class OIDCIdentityProvider:
             timeout=httpx.Timeout(_HTTP_TIMEOUT_SECONDS),
         )
 
-    async def _fetch_json_bounded(self, url: str, *, max_bytes: int, label: str) -> dict[str, Any]:
+    async def _fetch_json_bounded(self, url: str, *, max_bytes: int, label: str) -> tuple[dict[str, Any], str | None]:
         chunks: list[bytes] = []
+        cache_control: str | None = None
         try:
             async with (
                 self._http_client() as http,
@@ -147,6 +176,7 @@ class OIDCIdentityProvider:
                 if resp.status_code != 200:
                     logger.warning("OIDC %s fetch failed with HTTP %d", label, resp.status_code)
                     raise IdentityVerificationError(f"Failed to fetch OIDC {label}")
+                cache_control = resp.headers.get("cache-control")
                 total = 0
                 async for chunk in resp.aiter_bytes():
                     total += len(chunk)
@@ -166,14 +196,14 @@ class OIDCIdentityProvider:
             raise IdentityVerificationError(f"Invalid JSON in OIDC {label}") from err
         if not isinstance(data, dict):
             raise IdentityVerificationError(f"OIDC {label} must be a JSON object")
-        return data
+        return data, cache_control
 
     async def _get_discovery(self) -> _OIDCDiscovery:
         if self._discovery is not None:
             return self._discovery
 
         discovery_url = f"{self.issuer_url}/.well-known/openid-configuration"
-        data = await self._fetch_json_bounded(discovery_url, max_bytes=_DISCOVERY_MAX_BYTES, label="discovery")
+        data, _ = await self._fetch_json_bounded(discovery_url, max_bytes=_DISCOVERY_MAX_BYTES, label="discovery")
 
         doc_issuer = data.get("issuer")
         if not isinstance(doc_issuer, str) or doc_issuer.rstrip("/") != self.issuer_url:
@@ -207,12 +237,15 @@ class OIDCIdentityProvider:
         return self._discovery
 
     async def _fetch_jwks(self, jwks_uri: str) -> list[dict[str, Any]]:
-        data = await self._fetch_json_bounded(jwks_uri, max_bytes=_JWKS_MAX_BYTES, label="jwks")
+        data, cache_control = await self._fetch_json_bounded(jwks_uri, max_bytes=_JWKS_MAX_BYTES, label="jwks")
         keys = data.get("keys")
         if not isinstance(keys, list) or not all(isinstance(k, dict) for k in keys):
             raise IdentityVerificationError("OIDC JWKS document missing valid 'keys' list")
+        now = self._clock()
+        ttl = _parse_jwks_cache_ttl(cache_control, default_ttl=self.jwks_cache_ttl_seconds)
         self._jwks_keys = keys
-        self._jwks_fetched_at = self._clock()
+        self._jwks_fetched_at = now
+        self._jwks_expires_at = now + ttl
         return keys
 
     def _select_jwk(self, keys: list[dict[str, Any]], *, kid: str | None) -> dict[str, Any] | None:
@@ -225,7 +258,9 @@ class OIDCIdentityProvider:
         return sig_keys[0] if len(sig_keys) == 1 else None
 
     async def _resolve_signing_jwk(self, jwks_uri: str, *, kid: str | None) -> dict[str, Any]:
-        if self._jwks_keys is None:
+        now = self._clock()
+        cache_expired = self._jwks_expires_at is None or now >= self._jwks_expires_at
+        if self._jwks_keys is None or cache_expired:
             keys = await self._fetch_jwks(jwks_uri)
         else:
             keys = self._jwks_keys
@@ -278,6 +313,10 @@ class OIDCIdentityProvider:
         expected_issuer: str,
         expected_nonce: str | None,
     ) -> dict[str, Any]:
+        jwk_alg = jwk_dict.get("alg")
+        if isinstance(jwk_alg, str) and jwk_alg and jwk_alg != alg:
+            raise IdentityVerificationError("OIDC ID token algorithm does not match JWK alg")
+
         try:
             signing_key = jwt.PyJWK.from_dict(jwk_dict).key
             claims: dict[str, Any] = jwt.decode(

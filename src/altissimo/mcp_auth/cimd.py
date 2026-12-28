@@ -34,6 +34,7 @@ _CIMD_CACHE_DEFAULT_TTL_SECONDS = 300
 _CIMD_CACHE_MAX_TTL_SECONDS = 3600
 _CIMD_FAILURE_TTL_SECONDS = 60
 _CIMD_CACHE_MAX_ENTRIES = 256
+_CIMD_MAX_CONCURRENT_FETCHES = 16
 _CIMD_SUPPORTED_GRANT_TYPES = frozenset({"authorization_code", "refresh_token"})
 _CIMD_SUPPORTED_RESPONSE_TYPES = frozenset({"code"})
 _CIMD_HOSTNAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$")
@@ -238,6 +239,7 @@ class CIMDMetadataFetcher:
         transport: httpx.AsyncBaseTransport | None = None,
         clock: Callable[[], float] | None = None,
         max_cache_entries: int = _CIMD_CACHE_MAX_ENTRIES,
+        max_concurrent_fetches: int = _CIMD_MAX_CONCURRENT_FETCHES,
     ) -> None:
         self.allowed_hosts = allowed_hosts
         self._resolver = resolver or _default_resolve_host
@@ -245,6 +247,8 @@ class CIMDMetadataFetcher:
         self._clock = clock or time.monotonic
         self._max_cache_entries = max(1, max_cache_entries)
         self._cache: OrderedDict[str, _CIMDCacheEntry] = OrderedDict()
+        self._semaphore = anyio.Semaphore(max(1, max_concurrent_fetches))
+        self._in_flight: dict[str, tuple[anyio.Event, list[CIMDDocument | None]]] = {}
 
     def _cache_get(self, client_id: str) -> tuple[bool, CIMDDocument | None]:
         entry = self._cache.get(client_id)
@@ -286,6 +290,35 @@ class CIMDMetadataFetcher:
         if hit:
             return cached_doc
 
+        existing = self._in_flight.get(client_id)
+        if existing is not None:
+            event, result_box = existing
+            await event.wait()
+            return result_box[0] if result_box else None
+
+        event = anyio.Event()
+        result_box: list[CIMDDocument | None] = []
+        self._in_flight[client_id] = (event, result_box)
+        try:
+            async with self._semaphore:
+                hit, cached_doc = self._cache_get(client_id)
+                if hit:
+                    doc = cached_doc
+                else:
+                    doc = await self._fetch_uncached(client_id, hostname=hostname, path_and_query=path_and_query)
+            result_box.append(doc)
+            return doc
+        finally:
+            self._in_flight.pop(client_id, None)
+            event.set()
+
+    async def _fetch_uncached(
+        self,
+        client_id: str,
+        *,
+        hostname: str,
+        path_and_query: str,
+    ) -> CIMDDocument | None:
         try:
             addresses = await self._resolve(hostname)
         except Exception:  # never leak resolver error internals
@@ -318,7 +351,11 @@ class CIMDMetadataFetcher:
                     req = http.build_request(
                         "GET",
                         pinned_url,
-                        headers={"Host": hostname, "Accept": "application/json"},
+                        headers={
+                            "Host": hostname,
+                            "Accept": "application/json",
+                            "Accept-Encoding": "identity",
+                        },
                         extensions={"sni_hostname": hostname},
                     )
                     async with http.stream(
@@ -339,6 +376,14 @@ class CIMDMetadataFetcher:
                             )
                             self._cache_set(client_id, None, _CIMD_FAILURE_TTL_SECONDS)
                             return None
+                        content_encoding = resp.headers.get("content-encoding", "").strip().lower()
+                        if content_encoding and content_encoding != "identity":
+                            logger.warning(
+                                "Rejected CIMD metadata for host=%s reason=unsupported_content_encoding",
+                                hostname,
+                            )
+                            self._cache_set(client_id, None, _CIMD_FAILURE_TTL_SECONDS)
+                            return None
                         content_type = resp.headers.get("content-type", "").split(";", 1)[0].strip().lower()
                         if content_type != "application/json" and not content_type.endswith("+json"):
                             logger.warning("Rejected CIMD metadata for host=%s reason=non_json_content_type", hostname)
@@ -346,7 +391,9 @@ class CIMDMetadataFetcher:
                             return None
                         cache_control = resp.headers.get("cache-control")
                         total = 0
-                        async for chunk in resp.aiter_bytes():
+                        # Stream raw wire bytes so compressed bodies cannot expand past the cap.
+                        stream_iter = resp.aiter_bytes() if resp.is_stream_consumed else resp.aiter_raw()
+                        async for chunk in stream_iter:
                             total += len(chunk)
                             if total > _MAX_CIMD_BODY_BYTES:
                                 logger.warning("Rejected CIMD metadata for host=%s reason=body_too_large", hostname)

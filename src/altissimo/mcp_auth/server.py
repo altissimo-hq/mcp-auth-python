@@ -390,6 +390,8 @@ class _OAuthServerProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
         )
 
     async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
+        default_scope = " ".join(self._auth.scopes) if self._auth.scopes else None
+
         # Static clients ALWAYS take priority, even if their ID starts with https://.
         static_client = self._auth._static_clients_by_id.get(client_id)
         if static_client is not None:
@@ -402,7 +404,7 @@ class _OAuthServerProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
                     "token_endpoint_auth_method": static_client.token_endpoint_auth_method,
                     "grant_types": list(static_client.grant_types),
                     "response_types": list(static_client.response_types),
-                    "scope": static_client.scope,
+                    "scope": static_client.scope if static_client.scope is not None else default_scope,
                     "client_name": static_client.client_name or None,
                 }
             )
@@ -436,6 +438,7 @@ class _OAuthServerProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
                     "token_endpoint_auth_method": "none",
                     "grant_types": list(doc.grant_types),
                     "response_types": list(doc.response_types),
+                    "scope": default_scope,
                     "client_name": doc.client_name,
                 }
             )
@@ -480,7 +483,7 @@ class _OAuthServerProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
                 "token_endpoint_auth_method": auth_method,
                 "grant_types": claims.get("grant_types", ["authorization_code", "refresh_token"]),
                 "response_types": claims.get("response_types", ["code"]),
-                "scope": claims.get("scope"),
+                "scope": claims.get("scope") if claims.get("scope") is not None else default_scope,
                 "client_name": claims.get("client_name"),
             }
         )
@@ -1373,7 +1376,10 @@ class MCPAuth:
         """
         resolved_path = _normalize_mcp_path(streamable_http_path) if streamable_http_path is not None else self.mcp_path
         if resolved_path != self.mcp_path:
-            self.mcp_path = resolved_path
+            raise ValueError(
+                f"streamable_http_path={resolved_path!r} does not match MCPAuth(mcp_path={self.mcp_path!r}); "
+                "configure mcp_path when constructing MCPAuth or MCPAuth.from_env() instead"
+            )
         self.register_routes(server, mcp_path=resolved_path)
 
         effective_ts = (
@@ -1681,7 +1687,7 @@ class MCPAuth:
             _CURRENT_SYNC_RUNNER.reset(token)
 
     def _compute_effective_scopes(self, requested_scopes: list[str], decision: PolicyDecision) -> list[str]:
-        base_requested = list(requested_scopes) if requested_scopes else list(self.scopes)
+        base_requested = list(requested_scopes)
         if decision.scopes is not None:
             allowed = set(decision.scopes)
             return [s for s in base_requested if s in allowed]

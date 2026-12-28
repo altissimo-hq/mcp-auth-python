@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import logging
 
+import anyio
 import httpx
 import pytest
 from mcp.shared.auth import InvalidRedirectUriError
@@ -316,3 +318,68 @@ def test_cimd_literal_loopback_host_matching():
         client.validate_redirect_uri(_ANY_URL.validate_python("http://[::1]:54321/callback"))
     with pytest.raises(InvalidRedirectUriError):
         client.validate_redirect_uri(_ANY_URL.validate_python("http://127.0.0.1:54321/v6cb"))
+
+
+async def test_cimd_rejects_gzip_bomb_and_sends_identity_encoding():
+    """#12: CIMD requests identity encoding, rejects compressed bodies, and reads raw wire bytes."""
+    seen_accept_encoding: list[str] = []
+    bomb = gzip.compress(b" " * (2 * 1024 * 1024))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_accept_encoding.append(request.headers.get("accept-encoding", ""))
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/json", "content-encoding": "gzip"},
+            content=bomb,
+        )
+
+    fetcher = CIMDMetadataFetcher(
+        resolver=lambda _h: ["93.184.216.34"],
+        transport=httpx.MockTransport(handler),
+    )
+    doc = await fetcher.fetch("https://attacker.example/bomb.json")
+    assert doc is None
+    assert seen_accept_encoding == ["identity"]
+
+
+async def test_cimd_coalesces_concurrent_inflight_fetches_and_bounds_concurrency():
+    """#12: identical concurrent CIMD fetches coalesce into one HTTP request and total concurrency is bounded."""
+    gate = anyio.Event()
+    calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        await gate.wait()
+        return httpx.Response(
+            200,
+            json={
+                "client_id": "https://claude.ai/oauth/meta.json",
+                "client_name": "Claude",
+                "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"],
+                "token_endpoint_auth_method": "none",
+            },
+        )
+
+    fetcher = CIMDMetadataFetcher(
+        resolver=lambda _h: ["93.184.216.34"],
+        transport=httpx.MockTransport(handler),
+        max_concurrent_fetches=2,
+    )
+    results: list[object] = []
+
+    async def worker() -> None:
+        results.append(await fetcher.fetch("https://claude.ai/oauth/meta.json"))
+
+    async def release() -> None:
+        await anyio.sleep(0.01)
+        gate.set()
+
+    async with anyio.create_task_group() as tg:
+        for _ in range(5):
+            tg.start_soon(worker)
+        tg.start_soon(release)
+
+    assert calls == 1
+    assert len(results) == 5
+    assert all(r is not None for r in results)

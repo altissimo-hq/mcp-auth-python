@@ -61,6 +61,7 @@ def _make_auth_and_app(
     health: dict[str, Any] | None = None,
     cookie_prefix: str = "mcp_auth",
     json_response: bool = False,
+    mcp_path: str = "/mcp",
 ) -> tuple[MCPAuth, FakeIdentityProvider, Any]:
     if static_clients is None:
         static_clients = []
@@ -87,6 +88,7 @@ def _make_auth_and_app(
         max_session_days=max_session_days,
         clock=clock,
         cookie_prefix=cookie_prefix,
+        mcp_path=mcp_path,
     )
     server = MCPServer(name="test", **auth.server_kwargs())
 
@@ -736,3 +738,85 @@ def test_refresh_store_outage_returns_503():
         # Drive flow manually to /token so we can inspect 503.
         with pytest.raises(AssertionError, match="503"):
             client.authenticate(client_id=reg["client_id"])
+
+
+def test_cimd_and_static_clients_succeed_with_configured_server_scopes():
+    """#10: CIMD and scope-less static clients requesting configured server scopes succeed."""
+    cimd_url = "https://claude.ai/oauth/mcp-oauth-client-metadata"
+    cimd_doc = {
+        "client_id": cimd_url,
+        "client_name": "Claude",
+        "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"],
+        "token_endpoint_auth_method": "none",
+    }
+    static_client = StaticClient(
+        client_id="static-no-scope",
+        redirect_uris=("https://claude.ai/api/mcp/auth_callback",),
+        token_endpoint_auth_method="none",
+        client_name="Static Client",
+    )
+
+    _auth, _fake, app = _make_auth_and_app(
+        scopes=("myapp.read", "myapp.write"),
+        required_scopes=("myapp.read",),
+        static_clients=[static_client],
+        cimd_resolver=lambda _h: ["93.184.216.34"],
+        cimd_transport=httpx.MockTransport(lambda _r: httpx.Response(200, json=cimd_doc)),
+    )
+    with OAuthTestClient(app, base_url=BASE_URL) as client:
+        tokens = client.authenticate(
+            client_id=cimd_url,
+            redirect_uri="https://claude.ai/api/mcp/auth_callback",
+            scope="myapp.read",
+        )
+        assert tokens["scope"] == "myapp.read"
+        assert "user-123" in client.call_tool("whoami")["content"][0]["text"]
+
+        client.http.cookies.clear()
+        static_tokens = client.authenticate(
+            client_id="static-no-scope",
+            redirect_uri="https://claude.ai/api/mcp/auth_callback",
+            scope="myapp.read",
+        )
+        assert static_tokens["scope"] == "myapp.read"
+
+
+def test_build_http_app_rejects_mismatched_streamable_http_path_and_supports_custom_mcp_path():
+    """#11: mcp_path is single source of truth; mismatched streamable_http_path raises ValueError."""
+    auth_bad = MCPAuth(
+        base_url=BASE_URL,
+        signing_keys=KEY,
+        identity_provider=FakeIdentityProvider(),
+        policy=AllowEmails(["alice@example.com"]),
+        refresh_store=InMemoryRefreshTokenStore(),
+    )
+    srv_bad = MCPServer(name="demo", **auth_bad.server_kwargs())
+    with pytest.raises(ValueError, match="streamable_http_path"):
+        auth_bad.build_http_app(srv_bad, streamable_http_path="/custom")
+
+    auth_custom, _fake, app_custom = _make_auth_and_app(mcp_path="/custom")
+    assert auth_custom.resource_server_url == f"{BASE_URL}/custom"
+    with OAuthTestClient(app_custom, base_url=BASE_URL, mcp_path="/custom") as client:
+        root_prm = client.http.get("/.well-known/oauth-protected-resource")
+        path_prm = client.http.get("/.well-known/oauth-protected-resource/custom")
+        assert root_prm.status_code == 200
+        assert path_prm.status_code == 200
+        assert root_prm.json()["resource"] == f"{BASE_URL}/custom"
+        assert path_prm.json()["resource"] == f"{BASE_URL}/custom"
+
+        client.authenticate()
+        assert "user-123" in client.call_tool("whoami")["content"][0]["text"]
+
+
+def test_refresh_never_widens_empty_initial_scope_grant():
+    """#14: refresh intersects previous grant and never widens an empty grant to server defaults."""
+    _auth, _fake, app = _make_auth_and_app(
+        scopes=("myapp.read", "myapp.admin"),
+        required_scopes=(),
+        policy=CallablePolicy(lambda _i: PolicyDecision(allowed=True, scopes=("myapp.admin",))),
+    )
+    with OAuthTestClient(app, base_url=BASE_URL) as client:
+        tokens = client.authenticate(scope="myapp.read")
+        assert not tokens.get("scope")
+        refreshed = client.refresh()
+        assert not refreshed.get("scope")
