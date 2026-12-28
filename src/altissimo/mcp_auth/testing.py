@@ -14,7 +14,11 @@ from urllib.parse import parse_qs, urlparse
 import anyio
 from starlette.testclient import TestClient
 
-from altissimo.mcp_auth.types import Identity, IdentityVerificationError, RefreshTokenStoreError
+from altissimo.mcp_auth.types import (
+    FamilyAlreadyExistsError,
+    Identity,
+    IdentityVerificationError,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -482,15 +486,15 @@ async def assert_refresh_store_contract(
     grace = 60
     store = store_factory(clock, grace)
 
-    # 1. Create family and reject duplicate family_id.
+    # 1. Create family and reject duplicate family_id with FamilyAlreadyExistsError.
     fam = "family_contract_0001"
     await store.create_family(family_id=fam, client_id="client-a", jti="jti-1", expires_at=int(now[0]) + 3600)
     try:
         await store.create_family(family_id=fam, client_id="client-a", jti="jti-x", expires_at=int(now[0]) + 3600)
-    except (RefreshTokenStoreError, ValueError):
+    except FamilyAlreadyExistsError:
         pass
     else:
-        raise AssertionError("create_family must fail if family_id already exists")
+        raise AssertionError("create_family must raise FamilyAlreadyExistsError if family_id already exists")
 
     # 2. Unknown family returns "unknown".
     unknown = await store.rotate_family(

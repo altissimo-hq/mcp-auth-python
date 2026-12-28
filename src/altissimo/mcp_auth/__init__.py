@@ -40,6 +40,7 @@ from altissimo.mcp_auth.stores import (
 )
 from altissimo.mcp_auth.types import (
     AuthEvent,
+    FamilyAlreadyExistsError,
     Identity,
     IdentityVerificationError,
     PolicyDecision,
@@ -73,6 +74,7 @@ __all__ = [
     "AnyOf",
     "AuthEvent",
     "CallablePolicy",
+    "FamilyAlreadyExistsError",
     "FirestoreRefreshTokenStore",
     "GoogleIdentityProvider",
     "Identity",

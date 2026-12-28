@@ -178,3 +178,36 @@ async def test_in_memory_store_lru_eviction_and_stateless_store():
     )
     assert r_ok.outcome == "ok"
     assert r_ok.active_jti == "2"
+
+
+def test_store_reuse_grace_seconds_is_bounded_and_matches_mcp_auth():
+    """#15: built-in stores enforce 0-300s grace bounds and MCPAuth rejects mismatched grace."""
+    from altissimo.mcp_auth import AllowAll, MCPAuth
+    from altissimo.mcp_auth.testing import FakeIdentityProvider
+
+    for bad in (-1, 301, True):
+        with pytest.raises(ValueError, match="reuse_grace_seconds"):
+            InMemoryRefreshTokenStore(reuse_grace_seconds=bad)
+        with pytest.raises(ValueError, match="reuse_grace_seconds"):
+            FirestoreRefreshTokenStore(project_id="proj", token_provider=lambda: "tok", reuse_grace_seconds=bad)
+
+    store = InMemoryRefreshTokenStore(reuse_grace_seconds=30)
+    assert store.reuse_grace_seconds == 30
+    with pytest.raises(ValueError, match="refresh_grace_seconds"):
+        MCPAuth(
+            base_url="https://mcp.example.com",
+            signing_keys="k" * 40,
+            identity_provider=FakeIdentityProvider(),
+            policy=AllowAll(),
+            refresh_store=store,
+            refresh_grace_seconds=0,
+        )
+
+    auth = MCPAuth(
+        base_url="https://mcp.example.com",
+        signing_keys="k" * 40,
+        identity_provider=FakeIdentityProvider(),
+        policy=AllowAll(),
+        refresh_store=store,
+    )
+    assert auth.refresh_grace_seconds == 30

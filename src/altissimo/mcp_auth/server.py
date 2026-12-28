@@ -81,6 +81,7 @@ from altissimo.mcp_auth.types import (
     AuthEventType,
     ConsentMode,
     EventCallback,
+    FamilyAlreadyExistsError,
     Identity,
     IdentityVerificationError,
     PolicyDecision,
@@ -724,19 +725,16 @@ class _OAuthServerProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
 
         family_id: str | None = None
         refresh_jti: str | None = None
-        if self._is_public_client(client) and not self._auth.is_stateless_refresh:
-            family_id = secrets.token_urlsafe(24)
+        if not self._auth.is_stateless_refresh:
+            code_jti = claims.get("jti")
+            if not isinstance(code_jti, str) or not code_jti:
+                raise TokenError(error="invalid_grant", error_description="Invalid or expired authorization code")
+            family_id = code_jti
             refresh_jti = secrets.token_urlsafe(24)
-            refresh_exp = now + min(self._auth.refresh_token_ttl, remaining)
-            await self._auth.refresh_store.create_family(
-                family_id=family_id,
-                client_id=client.client_id,
-                jti=refresh_jti,
-                expires_at=refresh_exp,
-            )
 
         extra_claims = claims.get("extra_claims") if isinstance(claims.get("extra_claims"), dict) else None
-        return self._mint_tokens(
+        # Mint tokens before persisting the family so TokenSizeError never leaves an orphan record.
+        issued_tokens = self._mint_tokens(
             client_id=client.client_id,
             identity=identity,
             scopes=scopes,
@@ -747,6 +745,29 @@ class _OAuthServerProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
             refresh_jti=refresh_jti,
             now=now,
         )
+
+        if family_id is not None and refresh_jti is not None:
+            refresh_exp = now + min(self._auth.refresh_token_ttl, remaining)
+            try:
+                await self._auth.refresh_store.create_family(
+                    family_id=family_id,
+                    client_id=client.client_id,
+                    jti=refresh_jti,
+                    expires_at=refresh_exp,
+                )
+            except FamilyAlreadyExistsError:
+                await self._auth.refresh_store.revoke_family(family_id=family_id)
+                logger.warning(
+                    "Authorization code replay detected; revoked family=%s for email_hash=%s",
+                    family_id[:8],
+                    self._auth.email_log_id(identity.email),
+                )
+                raise TokenError(
+                    error="invalid_grant",
+                    error_description="Authorization code has already been used",
+                ) from None
+
+        return issued_tokens
 
     async def load_refresh_token(
         self,
@@ -840,8 +861,8 @@ class _OAuthServerProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
 
         family_id: str | None = None
         next_jti: str | None = None
-        if self._is_public_client(client):
-            if self._auth.is_stateless_refresh:
+        if self._auth.is_stateless_refresh:
+            if self._is_public_client(client):
                 store = self._auth.refresh_store
                 if isinstance(store, StatelessRefreshTokenStore) and not store.allow_stateless_public_refresh:
                     raise TokenError(
@@ -849,62 +870,62 @@ class _OAuthServerProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
                         error_description="Public-client refresh requires a stateful RefreshTokenStore",
                     )
                 next_jti = secrets.token_urlsafe(24)
-            else:
-                raw_family = claims.get("fam")
-                presented_jti = claims.get("jti")
-                if (
-                    not isinstance(raw_family, str)
-                    or not raw_family
-                    or not isinstance(presented_jti, str)
-                    or not presented_jti
-                ):
-                    logger.warning(
-                        "Token refresh denied: public-client token missing rotation claims for email_hash=%s",
-                        self._auth.email_log_id(identity.email),
-                    )
-                    raise TokenError(
-                        error="invalid_grant",
-                        error_description="Refresh token must be rotated; sign in again",
-                    )
-                family_id = raw_family
-                proposed_jti = secrets.token_urlsafe(24)
-                next_refresh_exp = now + min(self._auth.refresh_token_ttl, remaining)
-                rotate_result = await self._auth.refresh_store.rotate_family(
-                    family_id=family_id,
-                    client_id=client.client_id,
-                    presented_jti=presented_jti,
-                    new_jti=proposed_jti,
-                    expires_at=next_refresh_exp,
+        else:
+            raw_family = claims.get("fam")
+            presented_jti = claims.get("jti")
+            if (
+                not isinstance(raw_family, str)
+                or not raw_family
+                or not isinstance(presented_jti, str)
+                or not presented_jti
+            ):
+                logger.warning(
+                    "Token refresh denied: token missing rotation claims for email_hash=%s",
+                    self._auth.email_log_id(identity.email),
                 )
-                if rotate_result.outcome == "reused":
-                    logger.warning(
-                        "Refresh token reuse detected; revoked family=%s for email_hash=%s",
-                        family_id[:8],
-                        self._auth.email_log_id(identity.email),
-                    )
-                    await self._auth._emit_event(
-                        "refresh_reuse_detected",
-                        provider=identity.provider,
-                        client_id=client.client_id,
-                        email_hash=self._auth.email_log_id(identity.email),
-                        subject=identity.subject,
-                        metadata={"family_prefix": family_id[:8]},
-                    )
-                    raise TokenError(
-                        error="invalid_grant",
-                        error_description="Refresh token has already been used; sign in again",
-                    )
-                if rotate_result.outcome != "ok" or not rotate_result.active_jti:
-                    logger.warning(
-                        "Token refresh denied: unknown or expired family=%s for email_hash=%s",
-                        family_id[:8],
-                        self._auth.email_log_id(identity.email),
-                    )
-                    raise TokenError(
-                        error="invalid_grant",
-                        error_description="Refresh token is no longer valid; sign in again",
-                    )
-                next_jti = rotate_result.active_jti
+                raise TokenError(
+                    error="invalid_grant",
+                    error_description="Refresh token must be rotated; sign in again",
+                )
+            family_id = raw_family
+            proposed_jti = secrets.token_urlsafe(24)
+            next_refresh_exp = now + min(self._auth.refresh_token_ttl, remaining)
+            rotate_result = await self._auth.refresh_store.rotate_family(
+                family_id=family_id,
+                client_id=client.client_id,
+                presented_jti=presented_jti,
+                new_jti=proposed_jti,
+                expires_at=next_refresh_exp,
+            )
+            if rotate_result.outcome == "reused":
+                logger.warning(
+                    "Refresh token reuse detected; revoked family=%s for email_hash=%s",
+                    family_id[:8],
+                    self._auth.email_log_id(identity.email),
+                )
+                await self._auth._emit_event(
+                    "refresh_reuse_detected",
+                    provider=identity.provider,
+                    client_id=client.client_id,
+                    email_hash=self._auth.email_log_id(identity.email),
+                    subject=identity.subject,
+                    metadata={"family_prefix": family_id[:8]},
+                )
+                raise TokenError(
+                    error="invalid_grant",
+                    error_description="Refresh token has already been used; sign in again",
+                )
+            if rotate_result.outcome != "ok" or not rotate_result.active_jti:
+                logger.warning(
+                    "Token refresh denied: unknown or expired family=%s for email_hash=%s",
+                    family_id[:8],
+                    self._auth.email_log_id(identity.email),
+                )
+                raise TokenError(
+                    error="invalid_grant",
+                    error_description="Refresh token is no longer valid; sign in again",
+                )
+            next_jti = rotate_result.active_jti
 
         logger.info("Token refreshed for email_hash=%s", self._auth.email_log_id(identity.email))
         await self._auth._emit_event(
@@ -1068,7 +1089,7 @@ class MCPAuth:
         cimd_clock: Callable[[], float] | None = None,
         access_token_ttl: int = DEFAULT_ACCESS_TOKEN_TTL_SECONDS,
         refresh_token_ttl: int = DEFAULT_REFRESH_TOKEN_TTL_SECONDS,
-        refresh_grace_seconds: int = REFRESH_REUSE_GRACE_SECONDS,
+        refresh_grace_seconds: int | None = None,
         max_session_days: int = DEFAULT_MAX_SESSION_DAYS,
         sync_runner: SyncRunner | None = None,
         on_event: EventCallback | None = None,
@@ -1109,12 +1130,14 @@ class MCPAuth:
             max_val=MAX_REFRESH_TOKEN_TTL_SECONDS,
             name="refresh_token_ttl",
         )
-        self.refresh_grace_seconds = _validate_int_bound(
-            refresh_grace_seconds,
-            min_val=MIN_REFRESH_GRACE_SECONDS,
-            max_val=MAX_REFRESH_GRACE_SECONDS,
-            name="refresh_grace_seconds",
-        )
+        validated_grace: int | None = None
+        if refresh_grace_seconds is not None:
+            validated_grace = _validate_int_bound(
+                refresh_grace_seconds,
+                min_val=MIN_REFRESH_GRACE_SECONDS,
+                max_val=MAX_REFRESH_GRACE_SECONDS,
+                name="refresh_grace_seconds",
+            )
         self.max_session_days = _validate_int_bound(max_session_days, min_val=1, max_val=None, name="max_session_days")
         self.max_session_ttl_seconds = self.max_session_days * 24 * 3600
 
@@ -1173,6 +1196,7 @@ class MCPAuth:
                     "(configure FirestoreRefreshTokenStore / 'firestore', a custom RefreshTokenStore, "
                     "or StatelessRefreshTokenStore(allow_stateless_public_refresh=True) / 'stateless')."
                 )
+            self.refresh_grace_seconds = REFRESH_REUSE_GRACE_SECONDS if validated_grace is None else validated_grace
             self.refresh_store: RefreshTokenStore = InMemoryRefreshTokenStore(
                 clock=self._clock,
                 reuse_grace_seconds=self.refresh_grace_seconds,
@@ -1188,6 +1212,19 @@ class MCPAuth:
                     "allow_ephemeral_refresh_store=True is explicitly set; use FirestoreRefreshTokenStore "
                     "('firestore') or StatelessRefreshTokenStore ('stateless') instead."
                 )
+            if validated_grace is not None and not isinstance(refresh_store, StatelessRefreshTokenStore):
+                store_grace = getattr(refresh_store, "reuse_grace_seconds", None)
+                if store_grace != validated_grace:
+                    raise ValueError(
+                        "refresh_grace_seconds does not match the explicit refresh_store's reuse_grace_seconds; "
+                        "configure reuse_grace_seconds directly on the refresh_store instead"
+                    )
+            raw_store_grace = getattr(refresh_store, "reuse_grace_seconds", None)
+            self.refresh_grace_seconds = (
+                raw_store_grace
+                if isinstance(raw_store_grace, int) and not isinstance(raw_store_grace, bool)
+                else (REFRESH_REUSE_GRACE_SECONDS if validated_grace is None else validated_grace)
+            )
             self.refresh_store = refresh_store
 
         has_public_clients = (

@@ -820,3 +820,128 @@ def test_refresh_never_widens_empty_initial_scope_grant():
         assert not tokens.get("scope")
         refreshed = client.refresh()
         assert not refreshed.get("scope")
+
+
+def test_authorization_code_replay_fails_and_revokes_first_family():
+    """#13: OAuth 2.1 §4.1.3 single-use authorization codes reject replay and revoke issued family."""
+    import hashlib
+    import re
+    from urllib.parse import parse_qs
+
+    _auth, _fake, app = _make_auth_and_app()
+    with OAuthTestClient(app, base_url=BASE_URL) as client:
+        reg = client.register(token_endpoint_auth_method="none")
+        redirect_uri = reg["redirect_uris"][0]
+        verifier = "v" * 64
+        challenge = (
+            base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+        )
+        r_auth = client.http.get(
+            "/authorize",
+            params={
+                "client_id": reg["client_id"],
+                "redirect_uri": redirect_uri,
+                "response_type": "code",
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "state": "st-replay",
+            },
+            follow_redirects=False,
+        )
+        r_consent = client.http.get(r_auth.headers["location"], follow_redirects=False)
+        csrf = re.search(r'name="csrf_hash"\s+value="([^"]+)"', r_consent.text)
+        state = re.search(r'name="state"\s+value="([^"]+)"', r_consent.text)
+        assert csrf is not None
+        assert state is not None
+        r_post = client.http.post(
+            "/oauth/consent",
+            data={"state": state.group(1), "csrf_hash": csrf.group(1), "decision": "approve"},
+            follow_redirects=False,
+        )
+        upstream_state = parse_qs(urlparse(r_post.headers["location"]).query)["state"][0]
+        r_cb = client.http.get(
+            "/oauth/fake/callback",
+            params={"code": "fake-code", "state": upstream_state},
+            follow_redirects=False,
+        )
+        code = parse_qs(urlparse(r_cb.headers["location"]).query)["code"][0]
+
+        form = {
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": redirect_uri,
+            "client_id": reg["client_id"],
+            "code_verifier": verifier,
+        }
+        first = client.http.post("/token", data=form)
+        assert first.status_code == 200
+        first_rt = first.json()["refresh_token"]
+
+        second = client.http.post("/token", data=form)
+        assert second.status_code == 400
+        assert second.json()["error"] == "invalid_grant"
+
+        # First family must now be revoked so its refresh token cannot be used.
+        r_refresh = client.http.post(
+            "/token",
+            data={
+                "grant_type": "refresh_token",
+                "refresh_token": first_rt,
+                "client_id": reg["client_id"],
+            },
+        )
+        assert r_refresh.status_code == 400
+        assert r_refresh.json()["error"] == "invalid_grant"
+
+
+def test_confidential_client_revocation_and_refresh_rotation():
+    """#17: stateful stores track families for confidential clients so /revoke and rotation work."""
+    now = [time.time()]
+    _auth, _fake, app = _make_auth_and_app(clock=lambda: now[0])
+    with OAuthTestClient(app, base_url=BASE_URL) as client:
+        reg = client.register(token_endpoint_auth_method="client_secret_post")
+        tokens1 = client.authenticate(client_id=reg["client_id"], client_secret=reg["client_secret"])
+        rt1 = tokens1["refresh_token"]
+
+        tokens2 = client.refresh()
+        rt2 = tokens2["refresh_token"]
+        assert rt2 != rt1
+
+        # Replaying rotated rt1 after grace window revokes the family.
+        now[0] += 120
+        r_old = client.http.post(
+            "/token",
+            data={
+                "grant_type": "refresh_token",
+                "refresh_token": rt1,
+                "client_id": reg["client_id"],
+                "client_secret": reg["client_secret"],
+            },
+        )
+        assert r_old.status_code == 400
+        assert r_old.json()["error"] == "invalid_grant"
+
+        # Fresh session revoked via /revoke cannot refresh.
+        client.http.cookies.clear()
+        tokens3 = client.authenticate(client_id=reg["client_id"], client_secret=reg["client_secret"])
+        r_rev = client.http.post(
+            "/revoke",
+            data={
+                "token": tokens3["refresh_token"],
+                "token_type_hint": "refresh_token",
+                "client_id": reg["client_id"],
+                "client_secret": reg["client_secret"],
+            },
+        )
+        assert r_rev.status_code == 200
+        r_after = client.http.post(
+            "/token",
+            data={
+                "grant_type": "refresh_token",
+                "refresh_token": tokens3["refresh_token"],
+                "client_id": reg["client_id"],
+                "client_secret": reg["client_secret"],
+            },
+        )
+        assert r_after.status_code == 400
+        assert r_after.json()["error"] == "invalid_grant"

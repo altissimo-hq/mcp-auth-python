@@ -17,13 +17,26 @@ from typing import Any, Protocol
 import anyio
 import httpx
 
-from altissimo.mcp_auth.types import RefreshRotateResult, RefreshTokenStoreError
+from altissimo.mcp_auth.types import FamilyAlreadyExistsError, RefreshRotateResult, RefreshTokenStoreError
 
 logger = logging.getLogger("altissimo.mcp_auth")
 
 DEFAULT_FIRESTORE_DATABASE = "(default)"
 DEFAULT_FIRESTORE_COLLECTION = "mcp_auth_refresh_families"
 REFRESH_REUSE_GRACE_SECONDS = 60
+MIN_REFRESH_GRACE_SECONDS = 0
+MAX_REFRESH_GRACE_SECONDS = 300
+
+
+def _validate_reuse_grace_seconds(value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("reuse_grace_seconds must be an integer")
+    if value < MIN_REFRESH_GRACE_SECONDS or value > MAX_REFRESH_GRACE_SECONDS:
+        raise ValueError(
+            f"reuse_grace_seconds must be between {MIN_REFRESH_GRACE_SECONDS} and {MAX_REFRESH_GRACE_SECONDS}"
+        )
+    return value
+
 
 _REFRESH_STORE_MAX_ENTRIES = 4096
 _FIRESTORE_API_BASE = "https://firestore.googleapis.com/v1"
@@ -128,9 +141,14 @@ class InMemoryRefreshTokenStore:
     ) -> None:
         self._max_entries = max(1, max_entries)
         self._clock = clock or time.time
-        self._reuse_grace_seconds = max(0, reuse_grace_seconds)
+        self._reuse_grace_seconds = _validate_reuse_grace_seconds(reuse_grace_seconds)
         self._lock = threading.Lock()
         self._families: OrderedDict[str, _RefreshFamilyRecord] = OrderedDict()
+
+    @property
+    def reuse_grace_seconds(self) -> int:
+        """Configured grace window (seconds) for concurrent refresh retries."""
+        return self._reuse_grace_seconds
 
     def _prune_locked(self, now: float) -> None:
         expired = [fid for fid, rec in self._families.items() if rec.expires_at <= now]
@@ -150,7 +168,7 @@ class InMemoryRefreshTokenStore:
         with self._lock:
             self._prune_locked(self._clock())
             if family_id in self._families:
-                raise RefreshTokenStoreError("Refresh token family already exists")
+                raise FamilyAlreadyExistsError("Refresh token family already exists")
             while len(self._families) >= self._max_entries:
                 self._families.popitem(last=False)
             self._families[family_id] = _RefreshFamilyRecord(
@@ -245,10 +263,15 @@ class FirestoreRefreshTokenStore:
         self._transport = transport
         self._clock = clock or time.time
         self._max_tx_retries = max(1, max_tx_retries)
-        self._reuse_grace_seconds = max(0, reuse_grace_seconds)
+        self._reuse_grace_seconds = _validate_reuse_grace_seconds(reuse_grace_seconds)
         self._documents_base = f"{_FIRESTORE_API_BASE}/projects/{self.project_id}/databases/{self.database}/documents"
         self._adc_lock = threading.Lock()
         self._adc_credentials: Any | None = None
+
+    @property
+    def reuse_grace_seconds(self) -> int:
+        """Configured grace window (seconds) for concurrent refresh retries."""
+        return self._reuse_grace_seconds
 
     def _document_name(self, family_id: str) -> str:
         return f"projects/{self.project_id}/databases/{self.database}/documents/{self.collection}/{family_id}"
@@ -401,6 +424,8 @@ class FirestoreRefreshTokenStore:
         except httpx.HTTPError as err:
             logger.warning("Firestore create_family failed: network error")
             raise RefreshTokenStoreError("Failed to persist refresh token family") from err
+        if resp.status_code == 409:
+            raise FamilyAlreadyExistsError("Refresh token family already exists")
         if resp.status_code != 200:
             logger.warning("Firestore create_family failed with HTTP %d", resp.status_code)
             raise RefreshTokenStoreError("Failed to persist refresh token family")

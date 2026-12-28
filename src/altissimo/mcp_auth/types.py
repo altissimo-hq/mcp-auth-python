@@ -36,6 +36,10 @@ class RefreshTokenStoreError(RuntimeError):
     """Raised when a refresh token persistence backend fails."""
 
 
+class FamilyAlreadyExistsError(RefreshTokenStoreError):
+    """Raised when creating a refresh token family whose ID already exists."""
+
+
 class IdentityVerificationError(RuntimeError):
     """Raised when an upstream ``IdentityProvider`` cannot verify or exchange a login."""
 
