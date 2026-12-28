@@ -38,7 +38,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13", "3.14"]
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -73,6 +73,22 @@ jobs:
       - run: uv venv --python 3.12
       - run: uv pip install ".[all]" asgiref pytest pytest-asyncio pytest-cov respx "${{ matrix.mcp-spec }}"
       - run: uv run --no-sync pytest --cov=altissimo --cov-report=term-missing
+
+  test-lowest-direct:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+      - run: uv venv --python 3.12
+      - run: uv pip install --resolution lowest-direct ".[all]" asgiref pytest pytest-asyncio pytest-cov respx
+      - run: uv run --no-sync pytest
 
   build-and-extras-isolation:
     runs-on: ubuntu-latest

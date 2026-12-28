@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import jwt
@@ -397,3 +397,47 @@ async def test_oidc_jwks_cache_expires_removed_key_and_enforces_jwk_alg():
     with pytest.raises(IdentityVerificationError, match="No matching OIDC signing key"):
         await provider.exchange_code(code="RS256", redirect_uri="https://srv.example/cb", nonce="n1")
     assert jwks_fetches[0] == 2
+
+
+async def test_google_and_oidc_constructor_and_verification_edge_cases():
+    """#22: cover remaining validation branches in GoogleIdentityProvider and OIDCIdentityProvider."""
+    from altissimo.mcp_auth.oidc import _parse_jwks_cache_ttl
+
+    assert _parse_jwks_cache_ttl(None, default_ttl=3600) == 3600
+    assert _parse_jwks_cache_ttl("no-store", default_ttl=3600) == 300
+    assert _parse_jwks_cache_ttl("max-age=notanint", default_ttl=3600) == 3600
+    assert _parse_jwks_cache_ttl("public", default_ttl=3600) == 3600
+
+    with pytest.raises(ValueError, match="jwks_cache_ttl_seconds"):
+        OIDCIdentityProvider(issuer_url="https://idp.example.com", client_id="cid", jwks_cache_ttl_seconds=10)
+    with pytest.raises(ValueError, match="query, fragment"):
+        OIDCIdentityProvider(issuer_url="https://idp.example.com?a=1", client_id="cid")
+    with pytest.raises(ValueError, match="must use https"):
+        OIDCIdentityProvider(issuer_url="http://idp.example.com", client_id="cid")
+
+    g_bad_json = GoogleIdentityProvider(
+        client_id="gid",
+        client_secret="gsec",
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, text="not-json")),
+        verify_id_token=lambda _tok, _aud: {},
+    )
+    with pytest.raises(IdentityVerificationError, match="Invalid JSON"):
+        await g_bad_json.exchange_code(code="c", redirect_uri="https://srv/cb")
+
+    g_bad_claims = GoogleIdentityProvider(
+        client_id="gid",
+        client_secret="gsec",
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"id_token": "tok"})),
+        verify_id_token=cast("Any", lambda _tok, _aud: "not-a-mapping"),
+    )
+    with pytest.raises(IdentityVerificationError, match="invalid claims"):
+        await g_bad_claims.exchange_code(code="c", redirect_uri="https://srv/cb")
+
+    g_bad_sub = GoogleIdentityProvider(
+        client_id="gid",
+        client_secret="gsec",
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"id_token": "tok"})),
+        verify_id_token=lambda _tok, _aud: {"iss": "https://accounts.google.com", "sub": "   "},
+    )
+    with pytest.raises(IdentityVerificationError, match="missing sub"):
+        await g_bad_sub.exchange_code(code="c", redirect_uri="https://srv/cb")

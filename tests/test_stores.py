@@ -211,3 +211,102 @@ def test_store_reuse_grace_seconds_is_bounded_and_matches_mcp_auth():
         refresh_store=store,
     )
     assert auth.refresh_grace_seconds == 30
+
+
+async def test_firestore_retry_exhaustion_and_error_branches():
+    """#22: cover Firestore beginTransaction/get/commit retry exhaustion and invalid family IDs."""
+    # Invalid family_id in InMemory and Firestore stores.
+    mem = InMemoryRefreshTokenStore()
+    with pytest.raises(ValueError, match="Invalid refresh token family ID"):
+        await mem.create_family(family_id="bad/id", client_id="c", jti="j1", expires_at=9_999_999_999)
+    assert (
+        await mem.rotate_family(
+            family_id="bad/id", client_id="c", presented_jti="j1", new_jti="j2", expires_at=9_999_999_999
+        )
+    ).outcome == "unknown"
+    await mem.revoke_family(family_id="bad/id")
+
+    # Firestore beginTransaction 503 retry exhaustion and invalid JSON response.
+    store_503 = FirestoreRefreshTokenStore(
+        project_id="proj",
+        token_provider=lambda: "tok",
+        transport=httpx.MockTransport(lambda _r: httpx.Response(503, text="busy")),
+        max_tx_retries=2,
+    )
+    with pytest.raises(RefreshTokenStoreError, match="start Firestore transaction"):
+        await store_503.rotate_family(
+            family_id="fam_12345678", client_id="c", presented_jti="j1", new_jti="j2", expires_at=9_999_999_999
+        )
+
+    store_bad_json = FirestoreRefreshTokenStore(
+        project_id="proj",
+        token_provider=lambda: "tok",
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, text="not-json")),
+        max_tx_retries=1,
+    )
+    with pytest.raises(RefreshTokenStoreError, match="Invalid Firestore beginTransaction"):
+        await store_bad_json.rotate_family(
+            family_id="fam_12345678", client_id="c", presented_jti="j1", new_jti="j2", expires_at=9_999_999_999
+        )
+
+    # Firestore get 503 retry -> success + commit 503 retry exhaustion + network error exhaustion.
+    mode = ["get_503"]
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith(":beginTransaction"):
+            return httpx.Response(200, json={"transaction": "tx-1"})
+        if req.url.path.endswith(":rollback"):
+            raise httpx.ConnectError("rollback failed")
+        if req.method == "GET":
+            if mode[0] == "get_503":
+                return httpx.Response(503, text="read busy")
+            return httpx.Response(
+                200,
+                json={
+                    "fields": {
+                        "client_id": {"stringValue": "c"},
+                        "current_jti": {"stringValue": "j1"},
+                        "revoked": {"booleanValue": False},
+                        "expires_at": {"integerValue": "2000000000"},
+                    }
+                },
+            )
+        if req.url.path.endswith(":commit"):
+            if mode[0] == "commit_503":
+                return httpx.Response(503, text="commit busy")
+            raise httpx.ConnectError("net down")
+        return httpx.Response(404)
+
+    store_err = FirestoreRefreshTokenStore(
+        project_id="proj",
+        token_provider=lambda: "tok",
+        transport=httpx.MockTransport(handler),
+        clock=lambda: 1_700_000_000.0,
+        max_tx_retries=2,
+    )
+    with pytest.raises(RefreshTokenStoreError):
+        await store_err.rotate_family(
+            family_id="fam_12345678", client_id="c", presented_jti="j1", new_jti="j2", expires_at=2_000_000_000
+        )
+    mode[0] = "commit_503"
+    with pytest.raises(RefreshTokenStoreError, match="commit refresh token rotation"):
+        await store_err.rotate_family(
+            family_id="fam_12345678", client_id="c", presented_jti="j1", new_jti="j2", expires_at=2_000_000_000
+        )
+    mode[0] = "commit_net"
+    with pytest.raises(RefreshTokenStoreError, match="rotate refresh token family"):
+        await store_err.rotate_family(
+            family_id="fam_12345678", client_id="c", presented_jti="j1", new_jti="j2", expires_at=2_000_000_000
+        )
+
+    # create_family network error and invalid family_id.
+    with pytest.raises(ValueError, match="Invalid refresh token family ID"):
+        await store_err.create_family(family_id="bad/id", client_id="c", jti="j1", expires_at=2_000_000_000)
+    with pytest.raises(RefreshTokenStoreError, match="persist refresh token family"):
+        await store_err.create_family(family_id="fam_12345678", client_id="c", jti="j1", expires_at=2_000_000_000)
+    assert (
+        await store_err.rotate_family(
+            family_id="bad/id", client_id="c", presented_jti="j1", new_jti="j2", expires_at=2_000_000_000
+        )
+    ).outcome == "unknown"
+    await store_err.revoke_family(family_id="bad/id")

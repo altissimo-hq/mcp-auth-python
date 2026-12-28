@@ -26,7 +26,6 @@ from altissimo.mcp_auth.presets import (
     DEFAULT_REDIRECT_PRESETS,
     GOOGLE,
     LOOPBACK,
-    WEB_IDES,
     RedirectPolicy,
     RedirectPreset,
     is_allowed_redirect_uri,
@@ -55,7 +54,7 @@ from altissimo.mcp_auth.types import (
 try:
     __version__ = version("altissimo-mcp-auth")
 except PackageNotFoundError:  # pragma: no cover
-    __version__ = "0.1.0"
+    __version__ = "0.0.0"
 
 __all__ = [
     "ANTIGRAVITY",
@@ -65,7 +64,6 @@ __all__ = [
     "GOOGLE",
     "LOOPBACK",
     "MIN_SIGNING_KEY_BYTES",
-    "WEB_IDES",
     "AccessPolicy",
     "AllOf",
     "AllowAll",

@@ -93,13 +93,14 @@ auth = MCPAuth(
 )
 ```
 
-### Important: Microsoft Entra ID & `email_verified`
+### Important: Microsoft Entra ID & Non-Google OIDC Policies
 
-`OIDCIdentityProvider` maps a missing or non-boolean `email_verified` claim to `Identity.email_verified = False` and **never** defaults it to `True`.
+`OIDCIdentityProvider` maps a missing or non-boolean `email_verified` claim to `Identity.email_verified = False` and **never** defaults it to `True`. In addition, non-Google IdPs do not emit Google's `hd` (hosted domain) claim, so `Identity.domain` is `None`.
 
-Identity providers such as **Microsoft Entra ID** often omit `email_verified` and allow tenant administrators to edit `email` / `preferred_username`. As a result, `AllowEmails(..., require_verified_email=True)` will reject Entra ID tokens by default.
+As a result, the default strict built-in policies (`AllowAll()`, `AllowEmails(...)`, and `AllowDomains(..., require_matching_hd=True)`) will reject Entra ID or non-Google OIDC users unless configured for your IdP:
 
-Recommended pattern for Entra ID: pin immutable tenant and object identifiers (`tid` + `oid`) or `Identity.subject` via `CallablePolicy`:
+- **Non-Google OIDC that emits `email_verified: true`** (Okta, Auth0, Keycloak, Cognito): pass `AllowDomains(["example.com"], require_matching_hd=False)`.
+- **Microsoft Entra ID** (often omits `email_verified` and lets admins edit `email` / `preferred_username`): pin immutable tenant and object IDs (`tid` + `oid`) via `CallablePolicy`, or pin immutable `subject` IDs via `AllowEmails(..., allowed_subs=[...], require_verified_email=False)`:
 
 ```python
 from altissimo.mcp_auth import CallablePolicy, Identity
@@ -131,8 +132,8 @@ Keep `PolicyDecision.extra_claims` small (roles or short flags—never large per
 import hmac
 import time
 from asgiref.sync import sync_to_async
-from django.db import IntegrityError, transaction
-from altissimo.mcp_auth import RefreshRotateResult, RefreshTokenStoreError
+from django.db import DatabaseError, IntegrityError, transaction
+from altissimo.mcp_auth import FamilyAlreadyExistsError, RefreshRotateResult, RefreshTokenStoreError
 
 # Django model: RefreshFamily(family_id PK, client_id, current_jti, previous_jti,
 #                              rotated_at, expires_at, revoked)
@@ -140,8 +141,14 @@ from altissimo.mcp_auth import RefreshRotateResult, RefreshTokenStoreError
 
 class DjangoRefreshTokenStore:
     def __init__(self, *, reuse_grace_seconds: int = 60, clock=time.time) -> None:
+        if not 0 <= reuse_grace_seconds <= 300:
+            raise ValueError("reuse_grace_seconds must be between 0 and 300")
         self._grace = reuse_grace_seconds
         self._clock = clock
+
+    @property
+    def reuse_grace_seconds(self) -> int:
+        return self._grace
 
     async def create_family(self, *, family_id: str, client_id: str, jti: str, expires_at: int) -> None:
         def _create() -> None:
@@ -150,7 +157,9 @@ class DjangoRefreshTokenStore:
                     family_id=family_id, client_id=client_id, current_jti=jti, expires_at=expires_at, revoked=False
                 )
             except IntegrityError as err:
-                raise RefreshTokenStoreError("Refresh token family already exists") from err
+                raise FamilyAlreadyExistsError("Refresh token family already exists") from err
+            except DatabaseError as err:
+                raise RefreshTokenStoreError("Database error creating refresh token family") from err
 
         await sync_to_async(_create, thread_sensitive=True)()
 
@@ -159,41 +168,47 @@ class DjangoRefreshTokenStore:
     ) -> RefreshRotateResult:
         def _rotate() -> RefreshRotateResult:
             now = self._clock()
-            with transaction.atomic():
-                rec = RefreshFamily.objects.select_for_update().filter(family_id=family_id).first()
-                if rec is None or now >= rec.expires_at:
-                    return RefreshRotateResult("unknown")
-                if rec.revoked:
-                    return RefreshRotateResult("reused")
-                if rec.client_id != client_id:
+            try:
+                with transaction.atomic():
+                    rec = RefreshFamily.objects.select_for_update().filter(family_id=family_id).first()
+                    if rec is None or now >= rec.expires_at:
+                        return RefreshRotateResult("unknown")
+                    if rec.revoked:
+                        return RefreshRotateResult("reused")
+                    if rec.client_id != client_id:
+                        rec.revoked = True
+                        rec.save(update_fields=["revoked"])
+                        return RefreshRotateResult("reused")
+                    if hmac.compare_digest(rec.current_jti, presented_jti):
+                        rec.previous_jti = rec.current_jti
+                        rec.current_jti = new_jti
+                        rec.rotated_at = now
+                        rec.expires_at = expires_at
+                        rec.save(update_fields=["previous_jti", "current_jti", "rotated_at", "expires_at"])
+                        return RefreshRotateResult("ok", active_jti=new_jti)
+                    if (
+                        rec.previous_jti
+                        and rec.rotated_at is not None
+                        and hmac.compare_digest(rec.previous_jti, presented_jti)
+                        and now <= rec.rotated_at + self._grace
+                    ):
+                        return RefreshRotateResult("ok", active_jti=rec.current_jti)
                     rec.revoked = True
                     rec.save(update_fields=["revoked"])
                     return RefreshRotateResult("reused")
-                if hmac.compare_digest(rec.current_jti, presented_jti):
-                    rec.previous_jti = rec.current_jti
-                    rec.current_jti = new_jti
-                    rec.rotated_at = now
-                    rec.expires_at = expires_at
-                    rec.save(update_fields=["previous_jti", "current_jti", "rotated_at", "expires_at"])
-                    return RefreshRotateResult("ok", active_jti=new_jti)
-                if (
-                    rec.previous_jti
-                    and rec.rotated_at is not None
-                    and hmac.compare_digest(rec.previous_jti, presented_jti)
-                    and now <= rec.rotated_at + self._grace
-                ):
-                    return RefreshRotateResult("ok", active_jti=rec.current_jti)
-                rec.revoked = True
-                rec.save(update_fields=["revoked"])
-                return RefreshRotateResult("reused")
+            except DatabaseError as err:
+                raise RefreshTokenStoreError("Database error rotating refresh token family") from err
 
         return await sync_to_async(_rotate, thread_sensitive=True)()
 
     async def revoke_family(self, *, family_id: str) -> None:
-        await sync_to_async(
-            lambda: RefreshFamily.objects.filter(family_id=family_id).update(revoked=True),
-            thread_sensitive=True,
-        )()
+        def _revoke() -> None:
+            try:
+                RefreshFamily.objects.filter(family_id=family_id).update(revoked=True)
+            except DatabaseError as err:
+                raise RefreshTokenStoreError("Database error revoking refresh token family") from err
+
+        await sync_to_async(_revoke, thread_sensitive=True)()
 ```
 
 Validate your custom store in pytest using `await assert_refresh_store_contract(...)` from `altissimo.mcp_auth.testing`.

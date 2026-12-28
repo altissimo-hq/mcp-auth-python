@@ -4,7 +4,7 @@ OAuth 2.1 authentication layer (MCP `2025-11-25`) for remote Streamable HTTP [MC
 
 Drop it in front of any `mcp.server.mcpserver.MCPServer` to get out-of-the-box authentication across **Claude** (`claude.ai`, Claude Desktop, Claude Mobile, Claude Code), **ChatGPT** (web, Desktop, Mobile, Codex CLI), and **Google** (Antigravity App/IDE/CLI, plus explicit per-user callbacks for Gemini web/iOS)—with **Google**, **generic OIDC** (Okta, Auth0, Entra ID, Cognito, Keycloak), or your own custom `IdentityProvider`.
 
-> **Known client gap:** **Antigravity Web (`antigravity.google.com` / Remote Agents)** does not currently expose a UI to add custom remote MCP servers in web sessions (only Marketplace plugins). See [Known Client Gaps](docs/client-compatibility.md#known-client-gaps) for details.
+> **Known client gap:** **Antigravity Web (`antigravity.google.com` / Remote Agents)** does not currently expose a UI to add custom remote MCP servers in web sessions (only Marketplace plugins). See [Known Client Gaps](https://github.com/altissimo-hq/mcp-auth-python/blob/main/docs/client-compatibility.md#known-client-gaps) for details.
 
 ## Installation
 
@@ -82,7 +82,7 @@ Live end-to-end verified (`2026-12-27`) over HTTPS on Cloud Run with Firestore-b
 | **Gemini** | `gemini.google.com` Web, Gemini Mobile (iOS) | DCR (explicit per-user relay callback opt-in; iOS inherits web) | **PASS** |
 | **Antigravity Web** | `antigravity.google.com` (Remote Agents) | Custom remote MCP servers not yet exposed in client UI (`https://antigravity.google.com/oauth/callback` pre-included in `ANTIGRAVITY` preset) | **Blocked (client gap)** |
 
-See [docs/client-compatibility.md](docs/client-compatibility.md) for the full callback URI, `resource` parameter, and provenance matrix.
+See [docs/client-compatibility.md](https://github.com/altissimo-hq/mcp-auth-python/blob/main/docs/client-compatibility.md) for the full callback URI, `resource` parameter, and provenance matrix.
 
 ## Environment Variables (`MCPAuth.from_env`)
 
@@ -122,12 +122,12 @@ python -c "import secrets; print(secrets.token_urlsafe(48))"
 
 ## Documentation
 
-- [Custom Providers, Generic OIDC & SQL Refresh Stores](docs/providers-and-stores.md)
-- [Cloud Run, Co-Hosted Django/IAP Deployment & Migration Checklist](docs/deployment-and-migration.md)
-- [Live-Client Compatibility Matrix & Release Checklist](docs/client-compatibility.md)
-- [Runnable Hello World Demo](examples/hello_world/README.md)
-- [Full Requirements Specification](docs/requirements.md)
+- [Custom Providers, Generic OIDC & SQL Refresh Stores](https://github.com/altissimo-hq/mcp-auth-python/blob/main/docs/providers-and-stores.md)
+- [Cloud Run, Co-Hosted Django/IAP Deployment & Migration Checklist](https://github.com/altissimo-hq/mcp-auth-python/blob/main/docs/deployment-and-migration.md)
+- [Live-Client Compatibility Matrix & Release Checklist](https://github.com/altissimo-hq/mcp-auth-python/blob/main/docs/client-compatibility.md)
+- [Runnable Hello World Demo](https://github.com/altissimo-hq/mcp-auth-python/blob/main/examples/hello_world/README.md)
+- [Full Requirements Specification](https://github.com/altissimo-hq/mcp-auth-python/blob/main/docs/requirements.md)
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE).
+Apache-2.0. See [LICENSE](https://github.com/altissimo-hq/mcp-auth-python/blob/main/LICENSE).

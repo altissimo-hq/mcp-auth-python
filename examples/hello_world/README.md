@@ -40,14 +40,18 @@ Startup logs print the exact callback URL (`Configured upstream OAuth callback U
 
 2. **Grant the Cloud Run runtime service account** `roles/datastore.user` so `FirestoreRefreshTokenStore` can store rotating refresh-token families via ADC.
 
-3. **Build and deploy from the repository root**:
+3. **Compute the deterministic Cloud Run URL and deploy from the repository root**:
 
    ```bash
+   PROJECT_NUMBER="$(gcloud projects describe "${PROJECT_ID}" --format='value(projectNumber)')"
+   export MCP_BASE_URL="https://hello-world-mcp-${PROJECT_NUMBER}.us-central1.run.app"
+
    gcloud run deploy hello-world-mcp \
      --source . \
      --dockerfile examples/hello_world/Dockerfile \
      --region us-central1 \
      --allow-unauthenticated \
+     --set-env-vars "MCP_BASE_URL=${MCP_BASE_URL}" \
      --set-env-vars "MCP_SERVER_NAME=Hello World MCP" \
      --set-env-vars "MCP_ALLOWED_EMAILS=you@example.com" \
      --set-env-vars "MCP_REFRESH_STORE=firestore" \
@@ -57,6 +61,6 @@ Startup logs print the exact callback URL (`Configured upstream OAuth callback U
      --set-secrets "MCP_GOOGLE_CLIENT_SECRET=mcp-google-client-secret:latest"
    ```
 
-   *(Note: if your Cloud Run URL is created on the first deploy, set `MCP_BASE_URL` to the assigned `https://<service>-<hash>-uc.a.run.app` origin—with no trailing path—in a second `gcloud run services update`, and add `<MCP_BASE_URL>/oauth/google/callback` to your Google Cloud OAuth Web Client's Authorized Redirect URIs.)*
+   Add `${MCP_BASE_URL}/oauth/google/callback` to your Google Cloud OAuth 2.0 Web Client's Authorized Redirect URIs (or replace `MCP_BASE_URL` with your custom domain origin if fronting Cloud Run with a load balancer).
 
 4. **Connect your MCP clients** to `<MCP_BASE_URL>/mcp` and invoke the `hello_world` tool.

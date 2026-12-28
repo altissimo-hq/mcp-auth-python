@@ -71,13 +71,6 @@ GOOGLE = ANTIGRAVITY
 
 LOOPBACK = RedirectPreset(allow_loopback=True)
 
-WEB_IDES = RedirectPreset(
-    exact_uris=(
-        "https://www.cursor.com/agents/mcp/oauth/callback",
-        "https://vscode.dev/redirect",
-    ),
-)
-
 DEFAULT_REDIRECT_PRESETS = CLAUDE | CHATGPT | ANTIGRAVITY | LOOPBACK
 
 

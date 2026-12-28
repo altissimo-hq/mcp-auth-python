@@ -1418,7 +1418,21 @@ class MCPAuth:
     ) -> ASGIApp:
         """Build a Streamable HTTP ASGI app with OAuth 2.1 middleware and 503 error handlers.
 
-        Does NOT register ``/health`` unless ``health`` is explicitly provided.
+        Args:
+            server: ``MCPServer`` initialized with ``**auth.server_kwargs()``.
+            streamable_http_path: Must match ``self.mcp_path`` if supplied; omit to use ``self.mcp_path``.
+            stateless_http: Passed through to ``server.streamable_http_app`` (default ``True``).
+            json_response: Return JSON instead of SSE for Streamable HTTP responses (default ``False``).
+            host: Bind host used to build default ``TransportSecuritySettings`` (default ``"127.0.0.1"``).
+            transport_security: Optional explicit ``TransportSecuritySettings`` overriding the default.
+            health: Optional JSON payload served on ``GET``/``HEAD /health`` before ``Host`` validation.
+                Omit (default ``None``) to leave ``/health`` unregistered.
+
+        Returns:
+            ASGI application ready for ``uvicorn`` or ``wrap_asgi``.
+
+        Raises:
+            ValueError: if ``streamable_http_path`` differs from ``self.mcp_path``.
         """
         resolved_path = _normalize_mcp_path(streamable_http_path) if streamable_http_path is not None else self.mcp_path
         if resolved_path != self.mcp_path:
@@ -1484,6 +1498,36 @@ class MCPAuth:
         error_page_support_text: str | None = None,
     ) -> MCPAuth:
         """Build and validate ``MCPAuth`` from environment variables with ``prefix`` (default ``"MCP_"``).
+
+        Args:
+            prefix: Environment variable prefix (default ``"MCP_"``).
+            base_url: Optional explicit public origin overriding ``<prefix>BASE_URL``.
+            env: Optional mapping read instead of ``os.environ``.
+            server_name: Optional display name overriding ``<prefix>SERVER_NAME``.
+            scopes: Optional MCP scopes overriding ``<prefix>SCOPES``.
+            required_scopes: Optional required scopes (defaults to ``scopes``).
+            default_firestore_collection: Default Firestore collection when ``<prefix>FIRESTORE_COLLECTION`` is unset.
+            identity_provider: Optional pre-built ``IdentityProvider`` bypassing env provider lookup.
+            policy: Optional pre-built ``AccessPolicy`` bypassing ``<prefix>ALLOWED_EMAILS``.
+            refresh_store: Optional pre-built ``RefreshTokenStore`` bypassing ``<prefix>REFRESH_STORE``.
+            static_clients: Optional operator-configured static OAuth clients.
+            redirect_presets: Built-in redirect presets (defaults to ``DEFAULT_REDIRECT_PRESETS``).
+            redirect_uri_predicate: Optional custom redirect URI matcher.
+            on_event: Optional structured audit event callback.
+            sync_runner: Optional executor for synchronous policy/event callables.
+            allow_ephemeral_refresh_store: Allow ``InMemoryRefreshTokenStore`` on Cloud Run.
+            allow_unconsented_dynamic_clients: Allow ``consent_screen="never"`` with CIMD/DCR.
+            allow_stateless_public_refresh: Allow ``StatelessRefreshTokenStore`` with public clients.
+            cookie_prefix: Browser-binding cookie prefix (default ``"mcp_auth"``).
+            mcp_path: Streamable HTTP endpoint path (default ``"/mcp"``).
+            cimd_resolver: Optional injectable DNS resolver for CIMD tests.
+            cimd_transport: Optional injectable ``httpx.AsyncBaseTransport`` for CIMD tests.
+            cimd_clock: Optional injectable monotonic clock for CIMD tests.
+            clock: Optional injectable epoch clock for deterministic tests.
+            error_page_support_text: Optional extra support text shown on HTML error pages.
+
+        Returns:
+            Configured ``MCPAuth`` instance.
 
         Raises:
             ValueError: if required variables are missing, mutually exclusive variables are both set,

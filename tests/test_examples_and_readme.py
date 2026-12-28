@@ -40,35 +40,65 @@ def test_hello_world_example_builds_and_serves_health_and_401():
 
 
 def test_readme_quickstart_structure():
+    """#23: Extract and execute the actual README 5-Minute Quickstart code block."""
+    import re
+
     readme = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
     assert 'pip install "altissimo-mcp-auth>=0.1,<0.2"' in readme
     assert 'pip install "altissimo-mcp-auth[google]>=0.1,<0.2"' in readme
     assert "current_identity()" in readme
     assert "MCPAuth.from_env" in readme
 
-    # Verify the same quickstart pattern works end-to-end with FakeIdentityProvider.
-    from mcp.server.mcpserver import MCPServer
+    section = readme.split("## 5-Minute Quickstart", 1)[1].split("## Key Features", 1)[0]
+    match = re.search(r"```python\n(.*?)\n```", section, flags=re.DOTALL)
+    assert match is not None
+    quickstart_code = match.group(1)
+
+    namespace: dict[str, object] = {}
+    exec(compile(quickstart_code, "README.md#5-minute-quickstart", "exec"), namespace)  # noqa: S102
+    assert "auth" in namespace
+    assert "server" in namespace
+    assert "app" in namespace
+
+    # Swap only the upstream IdP in the executed snippet to verify full sign-in & tool call end-to-end.
+    google_ctor = (
+        'GoogleIdentityProvider(\n        client_id="YOUR_GOOGLE_CLIENT_ID",\n'
+        '        client_secret="YOUR_GOOGLE_CLIENT_SECRET",\n    )'
+    )
+    adapted_code = quickstart_code.replace(google_ctor, "FakeIdentityProvider()").replace(
+        "you@example.com", "owner@example.com"
+    )
+    ns_live: dict[str, object] = {"FakeIdentityProvider": FakeIdentityProvider}
+    exec(compile(adapted_code, "README.md#5-minute-quickstart-live", "exec"), ns_live)  # noqa: S102
+    live_auth = ns_live["auth"]
+    assert isinstance(live_auth, MCPAuth)
+    with OAuthTestClient(ns_live["app"], auth=live_auth) as client:
+        client.authenticate(redirect_uri="http://127.0.0.1:50000/cb")
+        assert client.call_tool("hello_world")["content"][0]["text"] == "Hello, owner@example.com (user-123)!"
+
+
+def test_deployment_docs_public_paths_table_matches_runtime():
+    """#23: Verify the public-paths table in docs/deployment-and-migration.md matches auth.public_paths()."""
+    import re
+
+    doc = (Path(__file__).parent.parent / "docs" / "deployment-and-migration.md").read_text(encoding="utf-8")
+    exact_match = re.search(r"\|\s*\*\*Exact\*\*\s*\|\s*(.*?)\s*\|", doc)
+    prefix_match = re.search(r"\|\s*\*\*Prefixes\*\*\s*\|\s*(.*?)\s*\|", doc)
+    assert exact_match is not None
+    assert prefix_match is not None
+
+    doc_exact = set(re.findall(r"`(/[^`]+)`", exact_match.group(1)))
+    doc_prefixes = {p for p in re.findall(r"`(/[^`]+)`", prefix_match.group(1)) if p.endswith("/") or p.endswith("-")}
 
     auth = MCPAuth(
         base_url="http://127.0.0.1:8000",
         signing_keys=KEY,
         identity_provider=FakeIdentityProvider(),
         policy=AllowEmails(["owner@example.com"]),
-        server_name="Hello World MCP",
     )
-    server = MCPServer(name="hello-world", **auth.server_kwargs())
-
-    @server.tool()
-    def hello_world() -> str:
-        from altissimo.mcp_auth import current_identity
-
-        ident = current_identity()
-        return f"Hello, {ident.email} ({ident.subject})!"
-
-    app = auth.build_http_app(server, host="127.0.0.1")
-    with OAuthTestClient(app, base_url="http://127.0.0.1:8000") as client:
-        client.authenticate(redirect_uri="http://127.0.0.1:50000/cb")
-        assert client.call_tool("hello_world")["content"][0]["text"] == "Hello, owner@example.com (user-123)!"
+    paths = auth.public_paths()
+    assert set(paths.exact) == doc_exact
+    assert set(paths.prefixes) == doc_prefixes
 
 
 def test_gcp_mcp_demo_example_matches_terraform_env_and_whoami():

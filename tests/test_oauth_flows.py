@@ -16,7 +16,6 @@ from starlette.testclient import TestClient
 
 from altissimo.mcp_auth import (
     DEFAULT_REDIRECT_PRESETS,
-    WEB_IDES,
     AllowAll,
     AllowEmails,
     AuthEvent,
@@ -216,13 +215,11 @@ def test_403_insufficient_scope_and_policy_scope_intersection():
         "http://127.0.0.1:43210/callback",
         "http://localhost:43210/callback",
         "http://[::1]:43210/callback",
-        "https://www.cursor.com/agents/mcp/oauth/callback",
-        "https://vscode.dev/redirect",
     ],
 )
 def test_every_builtin_client_preset_omitted_resource_succeeds(redirect_uri: str):
     """REQ-PROTO-06: Every built-in client preset signs in with omitted resource and calls a tool successfully."""
-    _auth, _fake, app = _make_auth_and_app(redirect_presets=DEFAULT_REDIRECT_PRESETS | WEB_IDES)
+    _auth, _fake, app = _make_auth_and_app(redirect_presets=DEFAULT_REDIRECT_PRESETS)
     with OAuthTestClient(app, base_url=BASE_URL) as client:
         tokens = client.authenticate(redirect_uri=redirect_uri, resource=None)
         decoded = jwt.decode(tokens["access_token"], options={"verify_signature": False})

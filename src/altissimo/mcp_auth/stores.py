@@ -130,7 +130,16 @@ class _RefreshFamilyRecord:
 
 
 class InMemoryRefreshTokenStore:
-    """Thread-safe bounded LRU in-memory ``RefreshTokenStore`` with atomic rotation and grace window."""
+    """Thread-safe bounded LRU in-memory ``RefreshTokenStore`` with atomic rotation and grace window.
+
+    Args:
+        max_entries: Maximum concurrent refresh families kept in memory before LRU eviction (default 4096).
+        clock: Optional epoch clock ``() -> float`` for deterministic tests.
+        reuse_grace_seconds: Grace window in seconds for concurrent refresh retries (0-300, default 60).
+
+    Raises:
+        ValueError: if ``reuse_grace_seconds`` is outside ``0..300``.
+    """
 
     def __init__(
         self,
@@ -238,8 +247,19 @@ class FirestoreRefreshTokenStore:
     Uses lazy ``google-auth`` ADC when ``token_provider`` is omitted so core installs stay
     independent of ``google-auth`` and host apps never share a Firestore client with auth state.
 
+    Args:
+        project_id: Google Cloud project ID hosting the Firestore database.
+        collection: Firestore collection name for refresh families (default ``"mcp_auth_refresh_families"``).
+        database: Firestore database ID (default ``"(default)"``).
+        token_provider: Optional sync/async callable returning a Bearer access token (bypasses ADC).
+        transport: Optional injectable ``httpx.AsyncBaseTransport`` for tests.
+        clock: Optional epoch clock ``() -> float`` for deterministic tests.
+        max_tx_retries: Maximum retry attempts on contention or transient 429/503/network errors (default 5).
+        reuse_grace_seconds: Grace window in seconds for concurrent refresh retries (0-300, default 60).
+
     Raises:
         ImportError: if ``token_provider`` is omitted and ``google-auth`` is not installed.
+        ValueError: if project/database/collection identifiers or ``reuse_grace_seconds`` are invalid.
     """
 
     def __init__(

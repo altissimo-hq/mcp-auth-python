@@ -19,7 +19,6 @@ from altissimo.mcp_auth import (
     DEFAULT_REDIRECT_PRESETS,
     GOOGLE,
     LOOPBACK,
-    WEB_IDES,
     RedirectPolicy,
     is_allowed_redirect_uri,
 )
@@ -39,12 +38,11 @@ def test_presets_composition_and_defaults():
     assert "https://antigravity.google.com/oauth/callback" in DEFAULT_REDIRECT_PRESETS.exact_uris
     assert DEFAULT_REDIRECT_PRESETS.allow_loopback is True
 
-    # WEB_IDES is opt-in only.
+    # Unverified web IDE callbacks are excluded from built-in presets; explicit opt-in works via allowed_redirect_uris.
     assert not is_allowed_redirect_uri("https://vscode.dev/redirect")
     assert not is_allowed_redirect_uri("https://www.cursor.com/agents/mcp/oauth/callback")
-    web_policy = RedirectPolicy(presets=DEFAULT_REDIRECT_PRESETS | WEB_IDES)
-    assert web_policy.is_allowed("https://vscode.dev/redirect")
-    assert web_policy.is_allowed("https://www.cursor.com/agents/mcp/oauth/callback")
+    explicit_policy = RedirectPolicy(allowed_redirect_uris=["https://vscode.dev/redirect"])
+    assert explicit_policy.is_allowed("https://vscode.dev/redirect")
 
     # Shared relay is excluded by default, permitted only as exact URI.
     relay_uri = "https://oauth-redirect.googleusercontent.com/r/user-123"

@@ -186,8 +186,19 @@ def wrap_asgi(
 
     Runs ASGI lifespan events for both ``mcp_app`` and ``fallback_app`` (startup: MCP then
     fallback; shutdown: fallback then MCP), routes MCP/OAuth paths to ``mcp_app``, and sends
-    all other requests to ``fallback_app``. When ``mcp_app`` is ``None``, returns
-    ``fallback_app`` directly.
+    all other requests to ``fallback_app``.
+
+    Args:
+        fallback_app: Host ASGI application receiving all non-MCP/OAuth traffic.
+        mcp_app: ASGI app built by ``MCPAuth.build_http_app``, or ``None`` to return
+            ``fallback_app`` directly.
+        mcp_path: Streamable HTTP endpoint path routed to ``mcp_app`` (default ``"/mcp"``).
+        dcr_enabled: Include ``/register`` in default public paths (default ``True``).
+        revocation_enabled: Include ``/revoke`` in default public paths (default ``True``).
+        path_matcher: Optional predicate overriding default public-path matching.
+
+    Returns:
+        Combined ASGI application (or ``fallback_app`` directly when ``mcp_app`` is ``None``).
     """
     if mcp_app is None:
         return fallback_app

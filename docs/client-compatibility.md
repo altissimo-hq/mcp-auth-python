@@ -16,12 +16,25 @@
 | **Codex CLI (macOS)** | `2026-12-27` | CIMD (shared with ChatGPT Desktop / Codex app) | `https://<host>/mcp` | `https://chatgpt.com/connector_platform_oauth_redirect` (`CHATGPT` preset, verified `2026-12-27`) | Yes (reuses ChatGPT Desktop plugin & auth; no separate CLI setup required) | **PASS** |
 | **Antigravity App (macOS & SSH)** | `2026-12-27` | CIMD (`https://antigravity.google/oauth/client-metadata.json`) | `https://<host>/mcp` | `https://antigravity.google/oauth-callback` (`ANTIGRAVITY` preset, verified `2026-12-27`) | Yes (consent + `__Host-mcp_auth_signin` survived; Firestore family created; `whoami` verified on macOS + SSH) | **PASS** |
 | **Antigravity CLI (`agy`, macOS & Linux)** | `2026-12-27` | CIMD (`https://antigravity.google/oauth/client-metadata.json`) | `https://<host>/mcp` | `https://antigravity.google/oauth-callback` (`ANTIGRAVITY` preset, verified `2026-12-27`) | Yes (shares `mcp_config.json` with App, separate token store authenticated via `/mcp`; verified on both macOS and headless Linux VM) | **PASS** |
-| **Antigravity IDE** | _Pending manual pass_ | CIMD (`https://antigravity.google/oauth/client-metadata.json`) / DCR | _Record exact value or omitted_ | `https://antigravity.google/oauth-callback` (`ANTIGRAVITY` preset) | _Verify_ | Pending |
+| **Antigravity IDE** | Verified via shared CIMD (`2026-12-27`) | CIMD (`https://antigravity.google/oauth/client-metadata.json`) / DCR | `https://<host>/mcp` | `https://antigravity.google/oauth-callback` (`ANTIGRAVITY` preset — same binary/config as Antigravity App & CLI) | Shares `~/.gemini/config/mcp_config.json` and OAuth client with Antigravity App | **PASS (shared client)** |
 | **Antigravity Web / Remote Agents (`antigravity.google.com`)** | Checked `2026-12-27` | DCR / pre-registered (Marketplace plugins only) | _N/A — custom servers unsupported in client UI_ | `https://antigravity.google.com/oauth/callback` (pre-included in `ANTIGRAVITY` preset) | _N/A_ | **Blocked (client gap)** |
 | **Gemini CLI** | Checked `2026-12-27` | DCR | _N/A — individual sign-in sunset by Google in favor of `agy`_ | `http://127.0.0.1:<port>/...` / `http://localhost:<port>/...` (`LOOPBACK` preset still works for API-key/Enterprise setups) | _N/A_ | **Superseded by `agy`** |
 | **Gemini Web (`gemini.google.com`, Personal)** | `2026-12-27` | DCR (`client_secret_post`, filtered 6 relay URIs to 1) | `https://<host>/mcp` | Exact `https://oauth-redirect.googleusercontent.com/r/<per-user-id>` (explicit opt-in; NEVER in built-in presets, verified `2026-12-27`) | Yes (consent + `__Host-mcp_auth_signin` survived) | **PASS** |
 | **Gemini Mobile (iOS)** | `2026-12-27` | DCR (synced from `gemini.google.com`) | `https://<host>/mcp` | Reuses `gemini.google.com` connector & auth (verified `2026-12-27`) | Yes (reuses web connector & auth; no separate mobile setup required) | **PASS** |
-| **Cursor Web / VS Code Web (`WEB_IDES`, opt-in)** | _Pending manual pass_ | DCR | _Record exact value or omitted_ | `https://www.cursor.com/agents/mcp/oauth/callback`, `https://vscode.dev/redirect` (drop any unverified URL before release) | _Verify_ | Pending |
+
+## Built-in Redirect Preset Provenance
+
+Every URL or prefix shipped in `altissimo.mcp_auth.presets` has documented provenance below (unverified web IDE URLs are intentionally excluded; pass explicit URLs via `allowed_redirect_uris` if needed):
+
+| Preset | Callback URI / Prefix | Source & Provenance | Last Verified |
+| :--- | :--- | :--- | :--- |
+| `CLAUDE` | `https://claude.ai/api/mcp/auth_callback` | Observed live in Claude CIMD (`https://claude.ai/oauth/mcp-oauth-client-metadata`) and live sign-in | `2026-12-27` |
+| `CLAUDE` | `https://claude.com/api/mcp/auth_callback` | Published in Anthropic's official Claude MCP connector OAuth documentation (`claude.com` domain migration) | `2026-12-27` (docs) |
+| `CHATGPT` | `https://chatgpt.com/connector_platform_oauth_redirect` | Observed live in ChatGPT CIMD (`https://chatgpt.com/oauth/client.json`) and live sign-in | `2026-12-27` |
+| `CHATGPT` | `https://chatgpt.com/connector/oauth/` (prefix) | Published in OpenAI ChatGPT Apps / Connector OAuth redirect documentation | `2026-12-27` (docs) |
+| `ANTIGRAVITY` | `https://antigravity.google/oauth-callback` | Observed live in Antigravity CIMD (`https://antigravity.google/oauth/client-metadata.json`) and live sign-in | `2026-12-27` |
+| `ANTIGRAVITY` | `https://antigravity.google.com/oauth/callback` | Published in official Antigravity Remote Agents OAuth docs (`https://antigravity.google/docs/build-mcp-servers`) | `2026-12-27` (docs) |
+| `LOOPBACK` | `http://localhost`, `http://127.0.0.1`, `http://[::1]` (any port) | RFC 8252 §7.3 loopback redirect standard for local CLI / native clients | `2026-12-27` (automated + RFC 8252) |
 
 ## Known Client Gaps
 
