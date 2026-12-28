@@ -21,11 +21,10 @@ from altissimo.mcp_auth.config import (
     STATE_TTL_SECONDS,
 )
 from altissimo.mcp_auth.crypto import client_id_digest
-from altissimo.mcp_auth.google import GoogleAccessDeniedError
 from altissimo.mcp_auth.identity import generate_pkce_pair
 from altissimo.mcp_auth.pages import render_consent_page, render_error_page, security_headers
 from altissimo.mcp_auth.policies import AccessPolicy, AllOf, AllowEmails, AnyOf
-from altissimo.mcp_auth.types import TokenSizeError
+from altissimo.mcp_auth.types import IdentityAccessDeniedError, TokenSizeError
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -181,7 +180,9 @@ async def handle_start(auth: MCPAuth, request: StarletteRequest) -> Response:
     if isinstance(validated, Response):
         return validated
     client_type = str(validated.get("client_type") or "dcr")
-    allowed_skip = auth.consent_screen == "never" or (auth.consent_screen == "auto" and client_type == "static")
+    allowed_skip = (
+        auth.consent_screen == "never" and (client_type == "static" or auth._allow_unconsented_dynamic_clients)
+    ) or (auth.consent_screen == "auto" and client_type == "static")
     if not allowed_skip:
         return _error_page(
             auth,
@@ -416,7 +417,7 @@ async def handle_callback(auth: MCPAuth, request: StarletteRequest) -> Response:
             code_verifier=upstream_verifier if isinstance(upstream_verifier, str) else None,
             nonce=upstream_nonce if isinstance(upstream_nonce, str) else None,
         )
-    except GoogleAccessDeniedError as err:
+    except IdentityAccessDeniedError as err:
         logger.warning("Upstream provider denied sign-in: %s", err)
         await auth._emit_event(
             "sign_in_denied",

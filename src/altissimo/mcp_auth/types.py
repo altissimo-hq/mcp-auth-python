@@ -44,6 +44,10 @@ class IdentityVerificationError(RuntimeError):
     """Raised when an upstream ``IdentityProvider`` cannot verify or exchange a login."""
 
 
+class IdentityAccessDeniedError(IdentityVerificationError):
+    """Raised by an ``IdentityProvider`` when a login is denied and should redirect with ``access_denied``."""
+
+
 class TokenSizeError(ValueError):
     """Raised when an encoded JWT exceeds the library's hard size limit."""
 

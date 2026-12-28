@@ -212,9 +212,7 @@ class _OAuthServerProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
             cimd_client._redirect_allowed_checker = self._auth.redirect_policy.is_allowed
             return cimd_client
 
-        if not self._auth.dcr_enabled:
-            return None
-
+        # Keep previously signed DCR JWTs resolvable even when POST /register is disabled (dcr_enabled=False).
         decoded = self._auth.keyring.decode_jwt(
             client_id,
             purpose="client",
@@ -316,9 +314,10 @@ class _OAuthServerProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
             ttl_seconds=STATE_TTL_SECONDS,
         )
 
-        skip_consent = self._auth.consent_screen == "never" or (
-            self._auth.consent_screen == "auto" and client_type == "static"
-        )
+        skip_consent = (
+            self._auth.consent_screen == "never"
+            and (client_type == "static" or self._auth._allow_unconsented_dynamic_clients)
+        ) or (self._auth.consent_screen == "auto" and client_type == "static")
         if skip_consent:
             return f"{self._auth.base_url}{START_PATH}?{urlencode({'state': consent_jwt})}"
         return f"{self._auth.base_url}{CONSENT_PATH}?{urlencode({'state': consent_jwt})}"

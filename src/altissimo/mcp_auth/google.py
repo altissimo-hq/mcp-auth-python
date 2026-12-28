@@ -13,7 +13,7 @@ from urllib.parse import urlencode
 import anyio
 import httpx
 
-from altissimo.mcp_auth.types import Identity, IdentityVerificationError
+from altissimo.mcp_auth.types import Identity, IdentityAccessDeniedError, IdentityVerificationError
 
 logger = logging.getLogger("altissimo.mcp_auth")
 
@@ -25,7 +25,7 @@ _TOKEN_TIMEOUT_SECONDS = 15.0
 GoogleIdTokenVerifier = Callable[[str, str], Mapping[str, Any]]
 
 
-class GoogleAccessDeniedError(IdentityVerificationError):
+class GoogleAccessDeniedError(IdentityAccessDeniedError):
     """Raised when a Google account fails verification checks that should return ``access_denied``."""
 
 

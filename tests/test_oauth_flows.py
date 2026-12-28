@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import logging
 import time
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, urlparse
 
@@ -21,6 +22,8 @@ from altissimo.mcp_auth import (
     AuthEvent,
     CallablePolicy,
     Identity,
+    IdentityAccessDeniedError,
+    IdentityVerificationError,
     InMemoryRefreshTokenStore,
     MCPAuth,
     PolicyDecision,
@@ -1022,3 +1025,84 @@ def test_confidential_client_revocation_and_refresh_rotation():
         )
         assert r_after.status_code == 400
         assert r_after.json()["error"] == "invalid_grant"
+
+
+def test_dcr_disabled_keeps_existing_signed_dcr_clients_working():
+    """#25: dcr_enabled=False disables POST /register while keeping previously signed DCR clients valid."""
+    _auth_open, _fake_open, app_open = _make_auth_and_app(dcr_enabled=True)
+    with OAuthTestClient(app_open, base_url=BASE_URL) as client:
+        pub_reg = client.register(token_endpoint_auth_method="none", client_name="Public DCR")
+        conf_reg = client.register(token_endpoint_auth_method="client_secret_post", client_name="Confidential DCR")
+
+    # Restart with dcr_enabled=False (CIMD-only for new clients).
+    _auth_closed, _fake_closed, app_closed = _make_auth_and_app(dcr_enabled=False, cimd_enabled=True)
+    with OAuthTestClient(app_closed, base_url=BASE_URL) as client:
+        as_meta = client.http.get("/.well-known/oauth-authorization-server").json()
+        assert "registration_endpoint" not in as_meta
+        r_reg = client.http.post(
+            "/register",
+            json={"redirect_uris": ["https://claude.ai/api/mcp/auth_callback"], "token_endpoint_auth_method": "none"},
+        )
+        assert r_reg.status_code == 404
+
+        # Previously registered public and confidential DCR clients continue signing in, refreshing, and calling tools.
+        client.authenticate(client_id=pub_reg["client_id"], redirect_uri="https://claude.ai/api/mcp/auth_callback")
+        assert "user-123" in client.call_tool("whoami")["content"][0]["text"]
+        client.refresh()
+
+        client.http.cookies.clear()
+        client.authenticate(
+            client_id=conf_reg["client_id"],
+            client_secret=conf_reg["client_secret"],
+            redirect_uri="https://claude.ai/api/mcp/auth_callback",
+        )
+        assert "user-123" in client.call_tool("whoami")["content"][0]["text"]
+        client.refresh()
+
+    # Leftover DCR clients still prompt consent when consent_screen="never" without allow_unconsented_dynamic_clients.
+    static_c = StaticClient(client_id="static-only", redirect_uris=["https://claude.ai/api/mcp/auth_callback"])
+    _auth_static, _fake_static, app_static = _make_auth_and_app(
+        cimd_enabled=False,
+        dcr_enabled=False,
+        static_clients=[static_c],
+        consent_screen="never",
+    )
+    with TestClient(app_static, base_url=BASE_URL) as http:
+        r_auth = http.get(
+            "/authorize",
+            params={
+                "client_id": pub_reg["client_id"],
+                "redirect_uri": "https://claude.ai/api/mcp/auth_callback",
+                "response_type": "code",
+                "code_challenge": "a" * 43,
+                "code_challenge_method": "S256",
+            },
+            follow_redirects=False,
+        )
+        assert r_auth.status_code == 302
+        assert urlparse(r_auth.headers["location"]).path == "/oauth/consent"
+
+
+def test_identity_access_denied_error_redirects_access_denied_and_decouples_routes():
+    """#26: IdentityAccessDeniedError redirects with access_denied and decouples routes.py from google.py."""
+    from altissimo.mcp_auth.google import GoogleAccessDeniedError
+
+    assert issubclass(GoogleAccessDeniedError, IdentityAccessDeniedError)
+    assert issubclass(IdentityAccessDeniedError, IdentityVerificationError)
+
+    routes_src = (Path(__file__).resolve().parent.parent / "src" / "altissimo" / "mcp_auth" / "routes.py").read_text(
+        encoding="utf-8"
+    )
+    assert "altissimo.mcp_auth.google" not in routes_src
+    assert "GoogleAccessDeniedError" not in routes_src
+
+    events: list[AuthEvent] = []
+    _auth, fake, app = _make_auth_and_app(on_event=events.append)
+    fake.error = IdentityAccessDeniedError("Upstream account email is not verified")
+
+    with OAuthTestClient(app, base_url=BASE_URL) as client, pytest.raises(AssertionError, match="access_denied"):
+        client.authenticate()
+
+    denied_events = [e for e in events if e.type == "sign_in_denied"]
+    assert len(denied_events) == 1
+    assert denied_events[0].reason == "Upstream account email is not verified"

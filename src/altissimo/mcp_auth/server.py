@@ -308,6 +308,7 @@ class MCPAuth:
                 "per-client approval prompt before sign-in (OAuth confused-deputy risk)."
             )
         self.consent_screen: ConsentMode = consent_screen
+        self._allow_unconsented_dynamic_clients = bool(allow_unconsented_dynamic_clients)
 
         self.redirect_policy = RedirectPolicy(
             presets=redirect_presets,
