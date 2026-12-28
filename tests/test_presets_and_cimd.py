@@ -13,23 +13,24 @@ from mcp.shared.auth import InvalidRedirectUriError
 from pydantic import AnyUrl, TypeAdapter
 
 from altissimo.mcp_auth import (
-    ANTIGRAVITY,
     CHATGPT,
     CLAUDE,
     DEFAULT_REDIRECT_PRESETS,
-    GOOGLE,
     LOOPBACK,
-    RedirectPolicy,
-    is_allowed_redirect_uri,
 )
 from altissimo.mcp_auth.cimd import CIMDClientInformation, CIMDMetadataFetcher, validate_cimd_client_id
-from altissimo.mcp_auth.presets import is_loopback_http_uri, validate_redirect_prefix, validate_redirect_uri_structure
+from altissimo.mcp_auth.presets import (
+    RedirectPolicy,
+    is_allowed_redirect_uri,
+    is_loopback_http_uri,
+    validate_redirect_prefix,
+    validate_redirect_uri_structure,
+)
 
 _ANY_URL = TypeAdapter(AnyUrl)
 
 
 def test_presets_composition_and_defaults():
-    assert GOOGLE == ANTIGRAVITY
     assert "https://claude.ai/api/mcp/auth_callback" in DEFAULT_REDIRECT_PRESETS.exact_uris
     assert "https://claude.com/api/mcp/auth_callback" in DEFAULT_REDIRECT_PRESETS.exact_uris
     assert "https://chatgpt.com/connector_platform_oauth_redirect" in DEFAULT_REDIRECT_PRESETS.exact_uris

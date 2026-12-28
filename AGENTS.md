@@ -2,9 +2,12 @@
 
 `altissimo-mcp-auth` adds OAuth 2.1 authentication (MCP `2025-11-25`) to remote Streamable HTTP MCP servers.
 
-- `src/altissimo/mcp_auth/server.py`: `MCPAuth` facade, OAuth 2.1 authorization server, consent/error pages, and `from_env`.
+- `src/altissimo/mcp_auth/server.py`: `MCPAuth` facade tying together `config.py`, `provider.py`, `routes.py`, and `pages.py`.
+- `src/altissimo/mcp_auth/provider.py`: internal `OAuthAuthorizationServerProvider` implementation.
+- `src/altissimo/mcp_auth/routes.py` & `pages.py`: browser consent/start/callback handlers and zero-JS HTML renderers.
+- `src/altissimo/mcp_auth/config.py`: URL/TTL validators and `from_env` parsing.
 - `src/altissimo/mcp_auth/http.py`: `OAuthCompatMiddleware`, `build_transport_security`, and `wrap_asgi`.
-- `src/altissimo/mcp_auth/crypto.py`: HKDF-SHA256 subkeys, `KeyRing` key rotation, and `email_log_id`.
+- `src/altissimo/mcp_auth/crypto.py`: HKDF-SHA256 subkeys, `KeyRing` JWT signing & AES-GCM auth-code sealing, and `email_log_id`.
 - `src/altissimo/mcp_auth/presets.py`: single-source redirect URI presets and strict URL parsing.
 - `src/altissimo/mcp_auth/cimd.py`: SSRF-guarded DNS-pinning CIMD fetcher and client models.
 - `src/altissimo/mcp_auth/google.py`, `oidc.py`, `identity.py`: upstream `IdentityProvider` protocol and built-ins.

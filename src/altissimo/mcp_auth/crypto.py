@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
+import json
 import math
 import secrets
 import time
@@ -11,6 +13,8 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 import jwt
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from altissimo.mcp_auth.types import TokenSizeError
 
@@ -21,6 +25,8 @@ MIN_SIGNING_KEY_BYTES = 32
 KEY_GENERATION_HINT = 'python -c "import secrets; print(secrets.token_urlsafe(48))"'
 
 _JWT_ALG = "HS256"
+_SEALED_VERSION = "v1"
+_SEALED_NONCE_BYTES = 12
 _HKDF_SALT = b"altissimo.mcp_auth.hkdf.v1"
 
 KeyPurpose = Literal[
@@ -59,6 +65,25 @@ def _derive_subkey(raw_key: bytes, purpose: KeyPurpose) -> bytes:
 
 def _compute_kid(raw_key: bytes) -> str:
     return _derive_subkey(raw_key, "kid").hex()[:16]
+
+
+def client_id_digest(client_id: str) -> str:
+    """Return a compact, URL-safe SHA-256 digest binding a token to ``client_id``."""
+    return base64.urlsafe_b64encode(hashlib.sha256(client_id.encode("utf-8")).digest()).rstrip(b"=").decode("ascii")
+
+
+def _b64url_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(encoded: str) -> bytes | None:
+    if not encoded:
+        return None
+    padding = "=" * (-len(encoded) % 4)
+    try:
+        return base64.urlsafe_b64decode(encoded + padding)
+    except ValueError:
+        return None
 
 
 def validate_signing_key(key: str, *, name: str = "signing_key") -> bytes:
@@ -274,3 +299,82 @@ class KeyRing:
             return claims, entry
 
         return None
+
+    def seal_token(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        purpose: KeyPurpose,
+        issuer: str,
+        ttl_seconds: int | None = None,
+        jti: str | None = None,
+        now: int | None = None,
+        max_bytes: int | None = None,
+    ) -> str:
+        """Encrypt and authenticate ``payload`` with AES-256-GCM using the primary key's HKDF subkey."""
+        issued_at = int(self._clock()) if now is None else now
+        claims: dict[str, Any] = {
+            **payload,
+            "iss": issuer,
+            "typ": f"mcp_auth_{purpose}",
+            "iat": issued_at,
+            "jti": jti if jti is not None else secrets.token_urlsafe(24),
+        }
+        if ttl_seconds is not None:
+            claims["exp"] = issued_at + ttl_seconds
+
+        entry = self.primary
+        nonce = secrets.token_bytes(_SEALED_NONCE_BYTES)
+        aad = f"altissimo.mcp_auth:{_SEALED_VERSION}:{purpose}:{issuer}:{entry.kid}".encode()
+        plaintext = json.dumps(claims, separators=(",", ":")).encode("utf-8")
+        ciphertext = AESGCM(entry.subkey(purpose)).encrypt(nonce, plaintext, aad)
+        token = f"{_SEALED_VERSION}.{entry.kid}.{_b64url_encode(nonce + ciphertext)}"
+        if max_bytes is not None and len(token.encode("ascii")) > max_bytes:
+            raise TokenSizeError(f"Encoded {purpose} token exceeds maximum size of {max_bytes} bytes")
+        return token
+
+    def open_token(
+        self,
+        token: str,
+        *,
+        purpose: KeyPurpose,
+        issuer: str,
+        require_exp: bool = True,
+        now: int | None = None,
+    ) -> tuple[dict[str, Any], KeyEntry] | None:
+        """Decrypt and verify a token produced by ``seal_token`` using its ``kid`` segment."""
+        parts = token.split(".")
+        if len(parts) != 3:
+            return None
+        version, kid, encoded_blob = parts
+        if version != _SEALED_VERSION or kid not in self._by_kid:
+            return None
+        blob = _b64url_decode(encoded_blob)
+        if blob is None or len(blob) <= _SEALED_NONCE_BYTES + 16:
+            return None
+
+        entry = self._by_kid[kid]
+        nonce = blob[:_SEALED_NONCE_BYTES]
+        ciphertext = blob[_SEALED_NONCE_BYTES:]
+        aad = f"altissimo.mcp_auth:{_SEALED_VERSION}:{purpose}:{issuer}:{kid}".encode()
+        try:
+            plaintext = AESGCM(entry.subkey(purpose)).decrypt(nonce, ciphertext, aad)
+            claims = json.loads(plaintext.decode("utf-8"))
+        except (InvalidTag, ValueError, UnicodeDecodeError):
+            return None
+
+        if not isinstance(claims, dict):
+            return None
+        if claims.get("iss") != issuer or claims.get("typ") != f"mcp_auth_{purpose}":
+            return None
+        iat = claims.get("iat")
+        if not isinstance(iat, (int, float)) or isinstance(iat, bool):
+            return None
+
+        current_time = int(self._clock()) if now is None else now
+        if require_exp or "exp" in claims:
+            exp = claims.get("exp")
+            if not isinstance(exp, (int, float)) or isinstance(exp, bool) or current_time >= exp:
+                return None
+
+        return claims, entry

@@ -106,16 +106,12 @@ def _make_auth_and_app(
     return auth, fake, app
 
 
-def test_prm_root_and_path_inserted_as_metadata_iss_exact_match_and_no_oidc_config():
-    """REQ-PROTO-01, REQ-PROTO-02, REQ-PROTO-08, REQ-PROTO-09, REQ-DX-01."""
-    auth, _fake, app = _make_auth_and_app(scopes=["myapp.read", "myapp.admin"], required_scopes=["myapp.read"])
+def test_prm_served_at_root_and_path_inserted_routes():
+    """REQ-PROTO-01, REQ-PROTO-08, REQ-DX-01: PRM parity, 401 challenge, no default /health."""
+    _auth, _fake, app = _make_auth_and_app(scopes=["myapp.read", "myapp.admin"], required_scopes=["myapp.read"])
     with TestClient(app, base_url=BASE_URL) as http:
-        # No /health by default (REQ-DX-01).
         assert http.get("/health").status_code == 404
-        # No fake /.well-known/openid-configuration (REQ-PROTO-02).
-        assert http.get("/.well-known/openid-configuration").status_code == 404
 
-        # Both path-inserted AND root PRM serve identical RFC 9728 metadata (REQ-PROTO-01).
         prm_path = http.get("/.well-known/oauth-protected-resource/mcp")
         prm_root = http.get("/.well-known/oauth-protected-resource")
         assert prm_path.status_code == 200
@@ -125,15 +121,30 @@ def test_prm_root_and_path_inserted_as_metadata_iss_exact_match_and_no_oidc_conf
         assert prm_root.json()["resource_name"] == "Test MCP Server"
         assert prm_root.json()["authorization_servers"] == [BASE_URL]
         assert prm_root.json()["scopes_supported"] == ["myapp.read", "myapp.admin"]
-        # Upstream OIDC scopes never leak into MCP metadata (REQ-PROTO-08 / ANTI-08).
         for oidc_scope in ("openid", "email", "profile", "offline_access"):
             assert oidc_scope not in prm_root.json()["scopes_supported"]
-        # OPTIONS CORS works on root PRM.
+
         opt = http.options("/.well-known/oauth-protected-resource")
         assert opt.status_code == 200
         assert opt.headers.get("access-control-allow-origin") == "*"
 
-        # AS metadata advertises RFC 8414 + CIMD + RFC 9207 iss + revocation (stateful).
+        unauth = http.post("/mcp", json={})
+        assert unauth.status_code == 401
+        www_auth = unauth.headers["www-authenticate"]
+        assert f'resource_metadata="{BASE_URL}/.well-known/oauth-protected-resource/mcp"' in www_auth
+        assert 'scope="myapp.read myapp.admin"' in www_auth
+
+    assert get_current_identity() is None
+    with pytest.raises(LookupError):
+        current_identity()
+
+
+def test_as_metadata_flags_and_no_fake_oidc_configuration():
+    """REQ-PROTO-02: RFC 8414 flags, CIMD + RFC 9207 iss, revocation, and no fake OIDC config."""
+    auth, _fake, app = _make_auth_and_app(scopes=["myapp.read", "myapp.admin"], required_scopes=["myapp.read"])
+    assert auth.revocation_enabled is True
+    with TestClient(app, base_url=BASE_URL) as http:
+        assert http.get("/.well-known/openid-configuration").status_code == 404
         as_meta = http.get("/.well-known/oauth-authorization-server").json()
         assert as_meta["issuer"] == BASE_URL
         assert not as_meta["issuer"].endswith("/")
@@ -147,19 +158,6 @@ def test_prm_root_and_path_inserted_as_metadata_iss_exact_match_and_no_oidc_conf
         assert as_meta["authorization_response_iss_parameter_supported"] is True
         assert as_meta["registration_endpoint"] == f"{BASE_URL}/register"
         assert as_meta["revocation_endpoint"] == f"{BASE_URL}/revoke"
-
-        # 401 challenge includes resource_metadata AND scope (REQ-PROTO-01).
-        unauth = http.post("/mcp", json={})
-        assert unauth.status_code == 401
-        www_auth = unauth.headers["www-authenticate"]
-        assert f'resource_metadata="{BASE_URL}/.well-known/oauth-protected-resource/mcp"' in www_auth
-        assert 'scope="myapp.read myapp.admin"' in www_auth
-
-    # Outside request context, get_current_identity returns None and current_identity raises LookupError.
-    assert get_current_identity() is None
-    with pytest.raises(LookupError):
-        current_identity()
-    assert auth.revocation_enabled is True
 
 
 def test_403_insufficient_scope_and_policy_scope_intersection():
@@ -432,9 +430,8 @@ def test_dual_token_auth_methods_and_mismatch_rejection():
         assert r_mismatch.json()["error"] == "invalid_client"
 
 
-def test_consent_spoofing_defense_error_pages_and_modes():
-    """REQ-SEC-02: DCR unverified labeling, banned untrusted URIs, HTML error pages, auto/never modes."""
-    events: list[AuthEvent] = []
+def test_consent_page_dcr_unverified_labeling_and_banned_uris():
+    """REQ-SEC-02: DCR unverified labeling, CIMD verified host, HTML escaping, and banned metadata URIs."""
     cimd_id = "https://claude.ai/oauth/client.json"
 
     def cimd_handler(_req: httpx.Request) -> httpx.Response:
@@ -452,21 +449,15 @@ def test_consent_spoofing_defense_error_pages_and_modes():
             },
         )
 
-    static_c = StaticClient(
-        client_id="static-app", redirect_uris=["https://claude.ai/api/mcp/auth_callback"], client_name="My Static"
-    )
     auth, _fake, app = _make_auth_and_app(
         server_name="<b>My Server</b>",
         cimd_resolver=lambda _h: ["93.184.216.34"],
         cimd_transport=httpx.MockTransport(cimd_handler),
-        static_clients=[static_c],
-        on_event=events.append,
     )
     assert auth.consent_cookie_name == "__Host-mcp_auth_consent"
     assert auth.signin_cookie_name == "__Host-mcp_auth_signin"
 
     with TestClient(app, base_url=BASE_URL) as http:
-        # 1. DCR consent screen labels client unverified, escapes HTML, shows localhost warning, drops banned URIs.
         reg = http.post(
             "/register",
             json={
@@ -504,7 +495,6 @@ def test_consent_spoofing_defense_error_pages_and_modes():
         assert "<script>" not in page.text
         assert "evil.example" not in page.text
 
-        # 2. CIMD consent screen displays verified client ID host and never renders banned metadata URIs.
         r_cimd = http.get(
             "/authorize",
             params={
@@ -523,13 +513,20 @@ def test_consent_spoofing_defense_error_pages_and_modes():
         assert "claude.ai" in cimd_page.text
         assert "evil.example" not in cimd_page.text
 
-        # 3. Browser error pages (zero-JS HTML, strict CSP, no redirect) for bad state & missing browser cookie.
+
+def test_consent_error_pages_for_missing_state_and_unbound_browser():
+    """REQ-SEC-02: Zero-JS HTML error pages for missing state and unbound browser callbacks."""
+    auth, _fake, app = _make_auth_and_app()
+    with TestClient(app, base_url=BASE_URL) as http:
         err_missing = http.get("/oauth/consent")
         assert err_missing.status_code == 400
         assert "text/html" in err_missing.headers["content-type"]
         assert "script-src 'none'" in err_missing.headers["content-security-policy"]
 
-        # Unbound browser hitting callback gets helpful HTML error page instructing user to restart in same browser!
+        reg = http.post(
+            "/register",
+            json={"redirect_uris": ["http://127.0.0.1:9999/cb"], "token_endpoint_auth_method": "none"},
+        ).json()
         state_jwt = auth.keyring.encode_jwt(
             {
                 "browser_binding": auth.keyring.hash_binding("browser_binding", "expected-nonce"),
@@ -551,11 +548,13 @@ def test_consent_spoofing_defense_error_pages_and_modes():
         assert "same browser" in unbound_resp.text.lower()
         assert "script-src 'none'" in unbound_resp.headers["content-security-policy"]
 
-    # 4. consent_screen="auto" skips consent for static_clients (via /oauth/start + browser cookie) but prompts DCR.
-    _auth_auto, _fake_auto, app_auto = _make_auth_and_app(
-        consent_screen="auto",
-        static_clients=[static_c],
+
+def test_consent_screen_auto_skips_only_static_clients():
+    """REQ-SEC-02: consent_screen='auto' skips consent for static_clients via /oauth/start."""
+    static_c = StaticClient(
+        client_id="static-app", redirect_uris=["https://claude.ai/api/mcp/auth_callback"], client_name="My Static"
     )
+    _auth, _fake, app_auto = _make_auth_and_app(consent_screen="auto", static_clients=[static_c])
     with OAuthTestClient(app_auto, base_url=BASE_URL) as client:
         r_static = client.http.get(
             "/authorize",
@@ -569,44 +568,30 @@ def test_consent_spoofing_defense_error_pages_and_modes():
             follow_redirects=False,
         )
         assert urlparse(r_static.headers["location"]).path == "/oauth/start"
-        # Full flow succeeds seamlessly.
         client.authenticate(client_id="static-app", redirect_uri="https://claude.ai/api/mcp/auth_callback")
         assert "user-123" in client.call_tool("whoami")["content"][0]["text"]
 
 
-def test_revocation_refresh_reuse_session_cap_503_outage_events_and_log_hygiene(caplog):
-    """REQ-PROTO-10, REQ-SEC-04, REQ-SEC-05, REQ-EXT-01, REQ-EXT-05."""
-    now = [time.time()]
-    events: list[AuthEvent] = []
+def test_policy_outage_on_refresh_returns_503_without_burning_token():
+    """REQ-EXT-05: Transient PolicyUnavailableError returns 503 and preserves refresh token."""
     policy_mode = ["ok"]
     extra_claims_val: dict[str, Any] = {"roles": ["viewer"]}
 
-    def dynamic_policy(ident: Identity) -> PolicyDecision:
+    def dynamic_policy(_ident: Identity) -> PolicyDecision:
         if policy_mode[0] == "outage":
             raise PolicyUnavailableError("DB down")
-        if policy_mode[0] == "deny":
-            return PolicyDecision(allowed=False, reason="Account disabled")
         if policy_mode[0] == "huge":
             return PolicyDecision(allowed=True, extra_claims={"blob": "x" * 5000})
         return PolicyDecision(allowed=True, extra_claims=dict(extra_claims_val))
 
-    auth, _fake, app = _make_auth_and_app(
-        policy=CallablePolicy(dynamic_policy),
-        max_session_days=2,
-        clock=lambda: now[0],
-        on_event=events.append,
-    )
-
-    with caplog.at_level(logging.DEBUG, logger="altissimo.mcp_auth"), OAuthTestClient(app, base_url=BASE_URL) as client:
+    _auth, _fake, app = _make_auth_and_app(policy=CallablePolicy(dynamic_policy))
+    with OAuthTestClient(app, base_url=BASE_URL) as client:
         tok1 = client.authenticate()
-        # Access token carries extra_claims; refresh token does NOT carry extra_claims!
         at1 = jwt.decode(tok1["access_token"], options={"verify_signature": False})
         rt1 = jwt.decode(tok1["refresh_token"], options={"verify_signature": False})
         assert at1["extra_claims"] == {"roles": ["viewer"]}
         assert "extra_claims" not in rt1
-        assert at1["sub"] == "user-123"
 
-        # Transient PolicyUnavailableError during refresh returns HTTP 503 (NOT 400) and does NOT consume refresh token!
         policy_mode[0] = "outage"
         r503 = client.http.post(
             "/token",
@@ -615,7 +600,6 @@ def test_revocation_refresh_reuse_session_cap_503_outage_events_and_log_hygiene(
         assert r503.status_code == 503
         assert r503.json()["error"] == "temporarily_unavailable"
 
-        # Once backend recovers, same refresh token succeeds and picks up UPDATED extra_claims!
         policy_mode[0] = "ok"
         extra_claims_val["roles"] = ["admin"]
         tok2 = client.refresh(refresh_token=tok1["refresh_token"])
@@ -623,7 +607,6 @@ def test_revocation_refresh_reuse_session_cap_503_outage_events_and_log_hygiene(
         assert "admin" in res["content"][0]["text"]
         assert "viewer" not in res["content"][0]["text"]
 
-        # Oversized extra_claims (>4096 bytes) fails loudly with HTTP 500 server_error.
         policy_mode[0] = "huge"
         r_big = client.http.post(
             "/token",
@@ -632,8 +615,17 @@ def test_revocation_refresh_reuse_session_cap_503_outage_events_and_log_hygiene(
         assert r_big.status_code == 500
         assert r_big.json()["error"] == "server_error"
 
-        # Refresh token reuse after grace window revokes the family and emits refresh_reuse_detected.
-        policy_mode[0] = "ok"
+
+def test_refresh_token_reuse_revokes_family_and_emits_event():
+    """REQ-SEC-04: Refresh token reuse after grace revokes family and emits refresh_reuse_detected."""
+    now = [time.time()]
+    events: list[AuthEvent] = []
+    _auth, _fake, app = _make_auth_and_app(clock=lambda: now[0], on_event=events.append)
+
+    with OAuthTestClient(app, base_url=BASE_URL) as client:
+        tok1 = client.authenticate()
+        tok2 = client.refresh(refresh_token=tok1["refresh_token"])
+
         now[0] += 120
         r_reuse = client.http.post(
             "/token",
@@ -642,12 +634,29 @@ def test_revocation_refresh_reuse_session_cap_503_outage_events_and_log_hygiene(
         assert r_reuse.status_code == 400
         assert r_reuse.json()["error"] == "invalid_grant"
 
-        # New session hitting max_session_days (2 days) clamps refresh exp to auth_time + 2 days.
+        r_after = client.http.post(
+            "/token",
+            data={"grant_type": "refresh_token", "refresh_token": tok2["refresh_token"], "client_id": client.client_id},
+        )
+        assert r_after.status_code == 400
+        assert r_after.json()["error"] == "invalid_grant"
+
+    assert {"client_registered", "sign_in_allowed", "token_refreshed", "refresh_reuse_detected"} <= {
+        e.type for e in events
+    }
+
+
+def test_max_session_days_caps_refresh_and_emits_event():
+    """REQ-SEC-04: max_session_days clamps refresh expiry and emits session_cap_exceeded."""
+    now = [time.time()]
+    events: list[AuthEvent] = []
+    auth, _fake, app = _make_auth_and_app(max_session_days=2, clock=lambda: now[0], on_event=events.append)
+
+    with OAuthTestClient(app, base_url=BASE_URL) as client:
         tok_cap = client.authenticate()
         rt_cap = jwt.decode(tok_cap["refresh_token"], options={"verify_signature": False})
         assert rt_cap["exp"] == rt_cap["auth_time"] + 2 * 24 * 3600
 
-        # A still-unexpired refresh token whose auth_time exceeds max_session_days emits session_cap_exceeded.
         old_session_rt = auth.keyring.encode_jwt(
             {
                 "client_id": client.client_id,
@@ -672,20 +681,91 @@ def test_revocation_refresh_reuse_session_cap_503_outage_events_and_log_hygiene(
         assert r_cap.status_code == 400
         assert r_cap.json()["error"] == "invalid_grant"
 
-        # Log hygiene: raw email, tokens, signing key never appear in altissimo.mcp_auth logs!
+    assert any(e.type == "session_cap_exceeded" for e in events)
+
+
+def test_oauth_logs_never_leak_secrets_or_raw_emails(caplog):
+    """REQ-SEC-05: Logs on altissimo.mcp_auth omit raw emails, signing keys, and tokens."""
+    _auth, _fake, app = _make_auth_and_app()
+    with caplog.at_level(logging.DEBUG, logger="altissimo.mcp_auth"), OAuthTestClient(app, base_url=BASE_URL) as client:
+        tok1 = client.authenticate()
+        tok2 = client.refresh(refresh_token=tok1["refresh_token"])
         assert "owner@example.com" not in caplog.text
         assert KEY not in caplog.text
         assert tok1["access_token"] not in caplog.text
         assert tok1["refresh_token"] not in caplog.text
+        assert tok2["access_token"] not in caplog.text
 
-    event_types = {e.type for e in events}
-    assert {
-        "client_registered",
-        "sign_in_allowed",
-        "token_refreshed",
-        "refresh_reuse_detected",
-        "session_cap_exceeded",
-    } <= event_types
+
+def test_authorization_code_is_encrypted_compact_and_size_capped():
+    """#24: Auth codes encrypt PII, avoid nesting the DCR client_id JWT, and enforce a size cap."""
+    import base64
+    import re
+
+    auth, _fake, app = _make_auth_and_app(
+        policy=CallablePolicy(lambda _i: PolicyDecision(allowed=True, extra_claims={"secret_tag": "top-secret-role"})),
+    )
+
+    with OAuthTestClient(app, base_url=BASE_URL) as client:
+        client.register(client_name="Test Client", redirect_uris=["https://claude.ai/api/mcp/auth_callback"])
+        assert client.client_id is not None
+        r_auth = client.http.get(
+            "/authorize",
+            params={
+                "client_id": client.client_id,
+                "redirect_uri": "https://claude.ai/api/mcp/auth_callback",
+                "response_type": "code",
+                "code_challenge": "a" * 43,
+                "code_challenge_method": "S256",
+                "state": "st-enc",
+            },
+            follow_redirects=False,
+        )
+        consent = client.http.get(r_auth.headers["location"])
+        state_val = re.search(r'name="state"\s+value="([^"]+)"', consent.text)
+        csrf_val = re.search(r'name="csrf_hash"\s+value="([^"]+)"', consent.text)
+        assert state_val is not None
+        assert csrf_val is not None
+        r_approve = client.http.post(
+            "/oauth/consent",
+            data={"state": state_val.group(1), "csrf_hash": csrf_val.group(1), "decision": "approve"},
+            follow_redirects=False,
+        )
+        upstream_state = parse_qs(urlparse(r_approve.headers["location"]).query)["state"][0]
+        r_cb = client.http.get(
+            "/oauth/fake/callback",
+            params={"code": "fake-code", "state": upstream_state},
+            follow_redirects=False,
+        )
+        assert r_cb.status_code == 302
+        auth_code = parse_qs(urlparse(r_cb.headers["location"]).query)["code"][0]
+
+        assert auth_code.startswith("v1.")
+        # Compact: DCR client_id JWT is hashed rather than nested, so code stays well under 1 KB.
+        assert len(auth_code.encode("ascii")) < 1024
+        # Opaque: decoding the ciphertext payload never reveals email, name, sub, or extra_claims.
+        parts = auth_code.split(".")
+        assert len(parts) == 3
+        blob = parts[2]
+        decoded_bytes = base64.urlsafe_b64decode(blob + "=" * (-len(blob) % 4))
+        for secret in (b"owner@example.com", b"user-123", b"top-secret-role", b"Owner"):
+            assert secret not in decoded_bytes
+            assert secret.decode("ascii") not in auth_code
+
+        # Tampered, malformed, and wrong-client sealed codes fail closed.
+        assert auth.keyring.open_token("not-a-sealed-token", purpose="code", issuer=BASE_URL) is None
+        assert auth.keyring.open_token("v2.bad.blob", purpose="code", issuer=BASE_URL) is None
+        assert auth.keyring.open_token("v1.unknownkid.aaaa", purpose="code", issuer=BASE_URL) is None
+        assert auth.keyring.open_token(f"v1.{auth.keyring.primary.kid}.short", purpose="code", issuer=BASE_URL) is None
+        assert auth.keyring.open_token(auth_code[:-2] + "AA", purpose="code", issuer=BASE_URL) is None
+        assert auth.keyring.open_token(auth_code, purpose="access", issuer=BASE_URL) is None
+
+    # Oversized extra_claims (>4096 bytes) on callback redirects server_error cleanly without crashing.
+    _auth_big, _fake_big, app_big = _make_auth_and_app(
+        policy=CallablePolicy(lambda _i: PolicyDecision(allowed=True, extra_claims={"blob": "x" * 5000})),
+    )
+    with OAuthTestClient(app_big, base_url=BASE_URL) as client, pytest.raises(AssertionError, match="server_error"):
+        client.authenticate()
 
 
 def test_unpinned_subject_logging_and_stateless_as_metadata_omits_revoke(caplog):

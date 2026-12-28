@@ -15,12 +15,11 @@ from starlette.testclient import TestClient
 
 from altissimo.mcp_auth import (
     FirestoreRefreshTokenStore,
-    OAuthCompatMiddleware,
-    RedirectPolicy,
     wrap_asgi,
 )
 from altissimo.mcp_auth.cimd import CIMDMetadataFetcher
-from altissimo.mcp_auth.http import _append_iss_to_redirect
+from altissimo.mcp_auth.http import OAuthCompatMiddleware, _append_iss_to_redirect
+from altissimo.mcp_auth.presets import RedirectPolicy
 
 
 def test_wrap_asgi_runs_both_mcp_and_fallback_lifespans_in_order():

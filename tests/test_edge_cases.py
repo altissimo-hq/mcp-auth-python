@@ -5,6 +5,7 @@ from __future__ import annotations
 import html as html_lib
 import json
 import re
+from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -59,7 +60,7 @@ def _extract_input(page_html: str, name: str) -> str:
     return html_lib.unescape(m.group(1))
 
 
-async def test_cimd_edge_cases_timeouts_dns_errors_lru_and_client_info():
+async def test_cimd_allowed_host_validation_and_transport_errors():
     with pytest.raises(ValueError, match="Invalid hostname"):
         validate_cimd_allowed_host("not a host!")
     with pytest.raises(ValueError, match="IP literals"):
@@ -68,14 +69,11 @@ async def test_cimd_edge_cases_timeouts_dns_errors_lru_and_client_info():
 
     cid = "https://client.example.com/meta.json"
 
-    # DNS resolver exception -> None + failure cached.
     def failing_dns(_host: str) -> list[str]:
         raise OSError("dns down")
 
-    f_dns = CIMDMetadataFetcher(resolver=failing_dns)
-    assert await f_dns.fetch(cid) is None
+    assert await CIMDMetadataFetcher(resolver=failing_dns).fetch(cid) is None
 
-    # Timeout and HTTPError -> None.
     def timeout_handler(_req: httpx.Request) -> httpx.Response:
         raise httpx.ReadTimeout("timed out")
 
@@ -88,14 +86,15 @@ async def test_cimd_edge_cases_timeouts_dns_errors_lru_and_client_info():
     f_err = CIMDMetadataFetcher(resolver=lambda _h: ["93.184.216.34"], transport=httpx.MockTransport(neterr_handler))
     assert await f_err.fetch(cid) is None
 
-    # Cache-Control: no-store clamps to 60s; LRU eviction with max_cache_entries=1.
+
+async def test_cimd_lru_eviction_and_client_info_redirect_validation():
+    cid = "https://client.example.com/meta.json"
     now = [100.0]
     calls = [0]
 
     def cc_handler(req: httpx.Request) -> httpx.Response:
         calls[0] += 1
-        path = req.url.path
-        full_id = f"https://client.example.com{path}"
+        full_id = f"https://client.example.com{req.url.path}"
         return httpx.Response(
             200,
             headers={"Content-Type": "application/json", "Cache-Control": "no-store"},
@@ -114,11 +113,9 @@ async def test_cimd_edge_cases_timeouts_dns_errors_lru_and_client_info():
     )
     assert await f_lru.fetch("https://client.example.com/a.json") is not None
     assert await f_lru.fetch("https://client.example.com/b.json") is not None
-    # a.json was evicted -> refetches.
     assert await f_lru.fetch("https://client.example.com/a.json") is not None
     assert calls[0] == 3
 
-    # CIMDClientInformation & StaticClientInformation validate_redirect_uri(None) and dynamic loopback.
     cimd_single = CIMDClientInformation.model_validate(
         {
             "client_id": cid,
@@ -351,8 +348,11 @@ async def test_firestore_validation_and_error_branches():
         await store_409.revoke_family(family_id="family_409_0001")
 
 
-def test_consent_deny_csrf_errors_callback_errors_and_health_middleware():
-    events: list[AuthEvent] = []
+def _make_edge_auth_app(
+    *,
+    events: list[AuthEvent] | None = None,
+    health: dict[str, Any] | None = None,
+) -> tuple[FakeIdentityProvider, Any]:
     fake = FakeIdentityProvider()
     auth = MCPAuth(
         base_url=BASE_URL,
@@ -360,46 +360,53 @@ def test_consent_deny_csrf_errors_callback_errors_and_health_middleware():
         identity_provider=fake,
         policy=AllowEmails(["owner@example.com"]),
         refresh_store=InMemoryRefreshTokenStore(),
-        on_event=events.append,
+        on_event=events.append if events is not None else None,
         error_page_support_text="Contact support@example.com for help.",
     )
     server = MCPServer(name="edge", **auth.server_kwargs())
-    app = auth.build_http_app(server, host="0.0.0.0", health={"ok": True})
+    return fake, auth.build_http_app(server, host="0.0.0.0", health=health)
 
+
+def _start_consent(http: TestClient, *, state: str = "st-edge") -> str:
+    reg = http.post(
+        "/register",
+        json={"redirect_uris": ["https://claude.ai/api/mcp/auth_callback"], "token_endpoint_auth_method": "none"},
+    ).json()
+    r_auth = http.get(
+        "/authorize",
+        params={
+            "client_id": reg["client_id"],
+            "redirect_uri": "https://claude.ai/api/mcp/auth_callback",
+            "response_type": "code",
+            "code_challenge": "a" * 43,
+            "code_challenge_method": "S256",
+            "state": state,
+        },
+        follow_redirects=False,
+    )
+    return r_auth.headers["location"]
+
+
+def test_health_middleware_serves_get_and_head_before_host_validation():
+    _fake, app = _make_edge_auth_app(health={"ok": True})
     with TestClient(app, base_url=BASE_URL) as http:
-        # Optional health middleware answers GET and HEAD before Host validation.
         assert http.get("/health", headers={"Host": "probe"}).json() == {"ok": True}
         head = http.head("/health", headers={"Host": "probe"})
         assert head.status_code == 200
         assert head.content == b""
 
-        # Register and start /authorize.
-        reg = http.post(
-            "/register",
-            json={"redirect_uris": ["https://claude.ai/api/mcp/auth_callback"], "token_endpoint_auth_method": "none"},
-        ).json()
-        r_auth = http.get(
-            "/authorize",
-            params={
-                "client_id": reg["client_id"],
-                "redirect_uri": "https://claude.ai/api/mcp/auth_callback",
-                "response_type": "code",
-                "code_challenge": "a" * 43,
-                "code_challenge_method": "S256",
-                "state": "st-deny",
-            },
-            follow_redirects=False,
-        )
-        consent_loc = r_auth.headers["location"]
 
-        # /oauth/start rejected when consent_screen="always".
+def test_consent_csrf_and_form_validation_errors():
+    _fake, app = _make_edge_auth_app()
+    with TestClient(app, base_url=BASE_URL) as http:
+        consent_loc = _start_consent(http)
         start_state = parse_qs(urlparse(consent_loc).query)["state"][0]
+
         r_start_blocked = http.get("/oauth/start", params={"state": start_state})
         assert r_start_blocked.status_code == 400
         assert "Consent required" in r_start_blocked.text
         assert "Contact support@example.com" in r_start_blocked.text
 
-        # GET consent page, test bad content-type, invalid decision, missing CSRF cookie, then deny.
         page = http.get(consent_loc)
         state_val = _extract_input(page.text, "state")
         csrf_val = _extract_input(page.text, "csrf_hash")
@@ -412,8 +419,6 @@ def test_consent_deny_csrf_errors_callback_errors_and_health_middleware():
             == 400
         )
 
-        # Missing CSRF cookie (cleared cookies) -> 403 HTML error page.
-        saved_cookies = dict(http.cookies)
         http.cookies.clear()
         r_csrf = http.post(
             "/oauth/consent",
@@ -421,9 +426,17 @@ def test_consent_deny_csrf_errors_callback_errors_and_health_middleware():
         )
         assert r_csrf.status_code == 403
         assert "text/html" in r_csrf.headers["content-type"]
-        http.cookies.update(saved_cookies)
 
-        # Deny redirects back to client with access_denied + state + RFC 9207 iss and emits consent_denied!
+
+def test_consent_deny_redirects_access_denied_with_iss():
+    events: list[AuthEvent] = []
+    _fake, app = _make_edge_auth_app(events=events)
+    with TestClient(app, base_url=BASE_URL) as http:
+        consent_loc = _start_consent(http, state="st-deny")
+        page = http.get(consent_loc)
+        state_val = _extract_input(page.text, "state")
+        csrf_val = _extract_input(page.text, "csrf_hash")
+
         r_deny = http.post(
             "/oauth/consent",
             data={"state": state_val, "csrf_hash": csrf_val, "decision": "deny"},
@@ -436,43 +449,52 @@ def test_consent_deny_csrf_errors_callback_errors_and_health_middleware():
         assert deny_qs["iss"] == [BASE_URL]
         assert any(e.type == "consent_denied" for e in events)
 
-        # Approve consent, then test upstream cancel (access_denied) and verification failure (server_error).
-        page2 = http.get(consent_loc)
-        st2 = _extract_input(page2.text, "state")
-        csrf2 = _extract_input(page2.text, "csrf_hash")
-        r_app = http.post(
-            "/oauth/consent", data={"state": st2, "csrf_hash": csrf2, "decision": "approve"}, follow_redirects=False
-        )
-        up_state = parse_qs(urlparse(r_app.headers["location"]).query)["state"][0]
 
+def test_callback_error_paths_and_malformed_basic_auth():
+    fake, app = _make_edge_auth_app()
+    with TestClient(app, base_url=BASE_URL) as http:
+        consent_loc = _start_consent(http)
+
+        page1 = http.get(consent_loc)
+        r_app1 = http.post(
+            "/oauth/consent",
+            data={
+                "state": _extract_input(page1.text, "state"),
+                "csrf_hash": _extract_input(page1.text, "csrf_hash"),
+                "decision": "approve",
+            },
+            follow_redirects=False,
+        )
+        up_state1 = parse_qs(urlparse(r_app1.headers["location"]).query)["state"][0]
         r_cancel = http.get(
-            "/oauth/fake/callback", params={"error": "access_denied", "state": up_state}, follow_redirects=False
+            "/oauth/fake/callback", params={"error": "access_denied", "state": up_state1}, follow_redirects=False
         )
         assert r_cancel.status_code == 302
         cancel_qs = parse_qs(urlparse(r_cancel.headers["location"]).query)
         assert cancel_qs["error"] == ["access_denied"]
         assert cancel_qs["iss"] == [BASE_URL]
 
-        # Upstream exchange failure redirects with server_error + iss.
         fake.error = IdentityVerificationError("upstream failed")
-        page3 = http.get(consent_loc)
-        st3 = _extract_input(page3.text, "state")
-        csrf3 = _extract_input(page3.text, "csrf_hash")
-        r_app3 = http.post(
-            "/oauth/consent", data={"state": st3, "csrf_hash": csrf3, "decision": "approve"}, follow_redirects=False
+        page2 = http.get(consent_loc)
+        r_app2 = http.post(
+            "/oauth/consent",
+            data={
+                "state": _extract_input(page2.text, "state"),
+                "csrf_hash": _extract_input(page2.text, "csrf_hash"),
+                "decision": "approve",
+            },
+            follow_redirects=False,
         )
-        up_state3 = parse_qs(urlparse(r_app3.headers["location"]).query)["state"][0]
-        r_fail = http.get("/oauth/fake/callback", params={"code": "c", "state": up_state3}, follow_redirects=False)
+        up_state2 = parse_qs(urlparse(r_app2.headers["location"]).query)["state"][0]
+        r_fail = http.get("/oauth/fake/callback", params={"code": "c", "state": up_state2}, follow_redirects=False)
         assert r_fail.status_code == 302
         fail_qs = parse_qs(urlparse(r_fail.headers["location"]).query)
         assert fail_qs["error"] == ["server_error"]
         assert fail_qs["iss"] == [BASE_URL]
 
-        # Callback missing/invalid state returns HTML 400.
         assert http.get("/oauth/fake/callback").status_code == 400
         assert http.get("/oauth/fake/callback", params={"state": "invalid"}).status_code == 400
 
-        # Malformed Basic auth header on /token returns 401.
         r_bad_basic = http.post(
             "/token",
             data={"grant_type": "refresh_token", "refresh_token": "x"},

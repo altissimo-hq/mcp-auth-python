@@ -12,7 +12,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 import anyio
@@ -21,6 +21,9 @@ from mcp.shared.auth import InvalidRedirectUriError, OAuthClientInformationFull
 from pydantic import AnyUrl, PrivateAttr
 
 from altissimo.mcp_auth.presets import has_unsafe_path, is_loopback_http_uri
+
+if TYPE_CHECKING:
+    from altissimo.mcp_auth.types import StaticClient
 
 logger = logging.getLogger("altissimo.mcp_auth")
 
@@ -168,8 +171,6 @@ def _validate_cimd_document(raw: Any, *, expected_client_id: str, host: str) -> 
     ):
         return None, "invalid_auth_methods"
 
-    # Accept public CIMD clients declaring "none" directly or in token_endpoint_auth_methods_supported;
-    # reject confidential-only CIMD clients that cannot authenticate as public clients.
     supports_none = (
         auth_method is None
         or auth_method == "none"
@@ -334,7 +335,7 @@ class CIMDMetadataFetcher:
             self._cache_set(client_id, None, _CIMD_FAILURE_TTL_SECONDS)
             return None
 
-        # Connect directly to validated IPs while preserving Host and TLS SNI to prevent DNS rebinding.
+        # Pin to validated IPs with Host and SNI to prevent DNS rebinding.
         body_chunks: list[bytes] = []
         cache_control: str | None = None
         last_transport_reason: str | None = None
@@ -446,6 +447,45 @@ class CIMDMetadataFetcher:
         return doc
 
 
+def _validate_client_redirect_uri(
+    redirect_uri: AnyUrl | None,
+    registered_uris: Sequence[AnyUrl] | None,
+    *,
+    allow_checker: Callable[[str], bool] | None = None,
+) -> AnyUrl:
+    if redirect_uri is None:
+        if registered_uris and len(registered_uris) == 1:
+            candidate = registered_uris[0]
+            if allow_checker is not None and not allow_checker(str(candidate)):
+                raise InvalidRedirectUriError("Redirect URI is not permitted by this server")
+            return candidate
+        raise InvalidRedirectUriError("redirect_uri must be specified unless the client has exactly one registered URI")
+
+    req_str = str(redirect_uri)
+    if allow_checker is not None and not allow_checker(req_str):
+        raise InvalidRedirectUriError("Redirect URI is not permitted by this server")
+
+    if registered_uris and redirect_uri in registered_uris:
+        return redirect_uri
+
+    if is_loopback_http_uri(req_str) and registered_uris:
+        req_parsed = urlparse(req_str)
+        for registered in registered_uris:
+            reg_str = str(registered)
+            if not is_loopback_http_uri(reg_str):
+                continue
+            reg_parsed = urlparse(reg_str)
+            # Literal host match: localhost, 127.0.0.1, and [::1] are not interchangeable.
+            if (
+                req_parsed.hostname == reg_parsed.hostname
+                and req_parsed.path == reg_parsed.path
+                and req_parsed.query == reg_parsed.query
+            ):
+                return redirect_uri
+
+    raise InvalidRedirectUriError(f"Redirect URI '{redirect_uri}' not registered for client")
+
+
 class CIMDClientInformation(OAuthClientInformationFull):
     """Public OAuth client loaded from a CIMD document with RFC 8252 §7.3 loopback redirect matching."""
 
@@ -459,39 +499,11 @@ class CIMDClientInformation(OAuthClientInformationFull):
 
     def validate_redirect_uri(self, redirect_uri: AnyUrl | None) -> AnyUrl:
         """Validate ``redirect_uri`` with exact match, RFC 8252 §7.3 loopback port matching, and server allowlist."""
-        if redirect_uri is None:
-            if self.redirect_uris and len(self.redirect_uris) == 1:
-                candidate = self.redirect_uris[0]
-                if self._redirect_allowed_checker is not None and not self._redirect_allowed_checker(str(candidate)):
-                    raise InvalidRedirectUriError("Redirect URI is not permitted by this server")
-                return candidate
-            raise InvalidRedirectUriError(
-                "redirect_uri must be specified unless the client has exactly one registered URI"
-            )
-
-        req_str = str(redirect_uri)
-        if self._redirect_allowed_checker is not None and not self._redirect_allowed_checker(req_str):
-            raise InvalidRedirectUriError("Redirect URI is not permitted by this server")
-
-        if self.redirect_uris and redirect_uri in self.redirect_uris:
-            return redirect_uri
-
-        if is_loopback_http_uri(req_str) and self.redirect_uris:
-            req_parsed = urlparse(req_str)
-            for registered in self.redirect_uris:
-                reg_str = str(registered)
-                if not is_loopback_http_uri(reg_str):
-                    continue
-                reg_parsed = urlparse(reg_str)
-                # Literal host match: localhost, 127.0.0.1, and [::1] are not interchangeable.
-                if (
-                    req_parsed.hostname == reg_parsed.hostname
-                    and req_parsed.path == reg_parsed.path
-                    and req_parsed.query == reg_parsed.query
-                ):
-                    return redirect_uri
-
-        raise InvalidRedirectUriError(f"Redirect URI '{redirect_uri}' not registered for client")
+        return _validate_client_redirect_uri(
+            redirect_uri,
+            self.redirect_uris,
+            allow_checker=self._redirect_allowed_checker,
+        )
 
 
 class StaticClientInformation(OAuthClientInformationFull):
@@ -503,30 +515,26 @@ class StaticClientInformation(OAuthClientInformationFull):
     def is_static_client(self) -> bool:
         return self._is_static_client
 
+    @classmethod
+    def from_static_client(
+        cls,
+        static_client: StaticClient,
+        *,
+        default_scope: str | None = None,
+    ) -> StaticClientInformation:
+        return cls.model_validate(
+            {
+                "client_id": static_client.client_id,
+                "client_secret": static_client.client_secret,
+                "client_secret_expires_at": 0 if static_client.client_secret is not None else None,
+                "redirect_uris": list(static_client.redirect_uris),
+                "token_endpoint_auth_method": static_client.token_endpoint_auth_method,
+                "grant_types": list(static_client.grant_types),
+                "response_types": list(static_client.response_types),
+                "scope": static_client.scope if static_client.scope is not None else default_scope,
+                "client_name": static_client.client_name or None,
+            }
+        )
+
     def validate_redirect_uri(self, redirect_uri: AnyUrl | None) -> AnyUrl:
-        if redirect_uri is None:
-            if self.redirect_uris and len(self.redirect_uris) == 1:
-                return self.redirect_uris[0]
-            raise InvalidRedirectUriError(
-                "redirect_uri must be specified unless the client has exactly one registered URI"
-            )
-
-        if self.redirect_uris and redirect_uri in self.redirect_uris:
-            return redirect_uri
-
-        req_str = str(redirect_uri)
-        if is_loopback_http_uri(req_str) and self.redirect_uris:
-            req_parsed = urlparse(req_str)
-            for registered in self.redirect_uris:
-                reg_str = str(registered)
-                if not is_loopback_http_uri(reg_str):
-                    continue
-                reg_parsed = urlparse(reg_str)
-                if (
-                    req_parsed.hostname == reg_parsed.hostname
-                    and req_parsed.path == reg_parsed.path
-                    and req_parsed.query == reg_parsed.query
-                ):
-                    return redirect_uri
-
-        raise InvalidRedirectUriError(f"Redirect URI '{redirect_uri}' not registered for client")
+        return _validate_client_redirect_uri(redirect_uri, self.redirect_uris)

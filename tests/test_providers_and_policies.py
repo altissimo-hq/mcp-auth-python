@@ -149,12 +149,22 @@ async def test_google_identity_provider_pkce_nonce_hd_and_contract(tmp_path):
         )
 
 
-async def test_oidc_provider_full_core_validation_jwks_rotation_and_entra_email_verified():
+def _make_mock_oidc_harness() -> tuple[
+    OIDCIdentityProvider,
+    list[float],
+    list[list[dict[str, Any]]],
+    list[int],
+    list[str],
+    Any,
+    Any,
+    dict[str, Any],
+    dict[str, Any],
+]:
     issuer = "https://idp.example.com"
     now = [1_700_000_000.0]
     rsa_priv1, rsa_jwk1 = _rsa_jwk_pair("kid-1")
     ec_priv2, ec_jwk2 = _ec_jwk_pair("kid-2")
-    active_jwks = [[rsa_jwk1]]
+    active_jwks: list[list[dict[str, Any]]] = [[rsa_jwk1]]
     jwks_fetches = [0]
     next_id_token = [""]
 
@@ -179,14 +189,6 @@ async def test_oidc_provider_full_core_validation_jwks_rotation_and_entra_email_
             return httpx.Response(200, json={"id_token": next_id_token[0]})
         return httpx.Response(404)
 
-    # Reject symmetric/none algorithms at construction.
-    with pytest.raises(ValueError, match="asymmetric"):
-        OIDCIdentityProvider(issuer_url=issuer, client_id="c1", allowed_algorithms=["HS256"])
-    with pytest.raises(ValueError, match="asymmetric"):
-        OIDCIdentityProvider(issuer_url=issuer, client_id="c1", allowed_algorithms=["none"])
-    with pytest.raises(ValueError, match="https://"):
-        OIDCIdentityProvider(issuer_url="http://idp.example.com", client_id="c1")
-
     provider = OIDCIdentityProvider(
         issuer_url=issuer,
         client_id="mcp-client-1",
@@ -195,11 +197,7 @@ async def test_oidc_provider_full_core_validation_jwks_rotation_and_entra_email_
         transport=httpx.MockTransport(idp_handler),
         clock=lambda: now[0],
     )
-
-    def mint(claims: dict[str, Any], *, priv: Any = rsa_priv1, alg: str = "RS256", kid: str = "kid-1") -> str:
-        return jwt.encode(claims, priv, algorithm=alg, headers={"kid": kid})
-
-    base_claims = {
+    base_claims: dict[str, Any] = {
         "iss": issuer,
         "sub": "oidc-sub-1",
         "aud": "mcp-client-1",
@@ -210,6 +208,26 @@ async def test_oidc_provider_full_core_validation_jwks_rotation_and_entra_email_
         "email_verified": True,
         "name": "Bob",
     }
+    return provider, now, active_jwks, jwks_fetches, next_id_token, rsa_priv1, ec_priv2, ec_jwk2, base_claims
+
+
+async def test_oidc_provider_core_id_token_validation():
+    """REQ-EXT-04: OIDC Core 1.0 §3.1.3.7 claim checks and asymmetric algorithm allowlist."""
+    issuer = "https://idp.example.com"
+    with pytest.raises(ValueError, match="asymmetric"):
+        OIDCIdentityProvider(issuer_url=issuer, client_id="c1", allowed_algorithms=["HS256"])
+    with pytest.raises(ValueError, match="asymmetric"):
+        OIDCIdentityProvider(issuer_url=issuer, client_id="c1", allowed_algorithms=["none"])
+    with pytest.raises(ValueError, match="https://"):
+        OIDCIdentityProvider(issuer_url="http://idp.example.com", client_id="c1")
+
+    provider, now, _active_jwks, jwks_fetches, next_id_token, rsa_priv1, _ec_priv2, _ec_jwk2, base_claims = (
+        _make_mock_oidc_harness()
+    )
+
+    def mint(claims: dict[str, Any]) -> str:
+        return jwt.encode(claims, rsa_priv1, algorithm="RS256", headers={"kid": "kid-1"})
+
     next_id_token[0] = mint(base_claims)
     ident = await assert_identity_provider_contract(
         provider,
@@ -221,24 +239,6 @@ async def test_oidc_provider_full_core_validation_jwks_rotation_and_entra_email_
     assert ident.email_verified is True
     assert jwks_fetches[0] == 1
 
-    # Unknown kid triggers rate-limited JWKS refresh: within 30s does NOT refetch.
-    active_jwks[0] = [rsa_jwk1, ec_jwk2]
-    next_id_token[0] = mint(base_claims, priv=ec_priv2, alg="ES256", kid="kid-2")
-    with pytest.raises(IdentityVerificationError, match="No matching OIDC signing key"):
-        await provider.exchange_code(
-            code="ok", redirect_uri="https://mcp.example.com/oauth/oidc/callback", nonce="test-nonce"
-        )
-    assert jwks_fetches[0] == 1
-
-    # After 30s cooldown, unknown kid refreshes JWKS and verifies ES256 token!
-    now[0] += 35.0
-    rotated_ident = await provider.exchange_code(
-        code="ok", redirect_uri="https://mcp.example.com/oauth/oidc/callback", nonce="test-nonce"
-    )
-    assert rotated_ident.subject == "oidc-sub-1"
-    assert jwks_fetches[0] == 2
-
-    # Multi-aud requires matching azp.
     next_id_token[0] = mint({**base_claims, "aud": ["mcp-client-1", "other-app"]})
     with pytest.raises(IdentityVerificationError, match="azp"):
         await provider.exchange_code(
@@ -251,7 +251,6 @@ async def test_oidc_provider_full_core_validation_jwks_rotation_and_entra_email_
     )
     assert multi_aud_ok.subject == "oidc-sub-1"
 
-    # Reject alg=HS256, expired exp, future iat, wrong iss, wrong nonce.
     next_id_token[0] = jwt.encode(base_claims, "s" * 40, algorithm="HS256")
     with pytest.raises(IdentityVerificationError, match="Disallowed"):
         await provider.exchange_code(
@@ -271,9 +270,41 @@ async def test_oidc_provider_full_core_validation_jwks_rotation_and_entra_email_
                 code="ok", redirect_uri="https://mcp.example.com/oauth/oidc/callback", nonce="test-nonce"
             )
 
-    # Entra ID style: missing email_verified or string "true" MUST map to email_verified=False!
+
+async def test_oidc_provider_rate_limited_jwks_rotation():
+    """REQ-EXT-04: Unknown kid refreshes JWKS only after the configured cooldown."""
+    provider, now, active_jwks, jwks_fetches, next_id_token, rsa_priv1, ec_priv2, ec_jwk2, base_claims = (
+        _make_mock_oidc_harness()
+    )
+    next_id_token[0] = jwt.encode(base_claims, rsa_priv1, algorithm="RS256", headers={"kid": "kid-1"})
+    await provider.exchange_code(
+        code="ok", redirect_uri="https://mcp.example.com/oauth/oidc/callback", nonce="test-nonce"
+    )
+    assert jwks_fetches[0] == 1
+
+    active_jwks[0] = [*active_jwks[0], ec_jwk2]
+    next_id_token[0] = jwt.encode(base_claims, ec_priv2, algorithm="ES256", headers={"kid": "kid-2"})
+    with pytest.raises(IdentityVerificationError, match="No matching OIDC signing key"):
+        await provider.exchange_code(
+            code="ok", redirect_uri="https://mcp.example.com/oauth/oidc/callback", nonce="test-nonce"
+        )
+    assert jwks_fetches[0] == 1
+
+    now[0] += 35.0
+    rotated_ident = await provider.exchange_code(
+        code="ok", redirect_uri="https://mcp.example.com/oauth/oidc/callback", nonce="test-nonce"
+    )
+    assert rotated_ident.subject == "oidc-sub-1"
+    assert jwks_fetches[0] == 2
+
+
+async def test_oidc_provider_never_defaults_email_verified_to_true():
+    """REQ-EXT-04: Missing or non-boolean email_verified maps to False (e.g. Entra ID)."""
+    provider, _now, _active_jwks, _jwks_fetches, next_id_token, rsa_priv1, _ec_priv2, _ec_jwk2, base_claims = (
+        _make_mock_oidc_harness()
+    )
     entra_claims = {k: v for k, v in base_claims.items() if k != "email_verified"} | {"oid": "o-1", "tid": "t-1"}
-    next_id_token[0] = mint(entra_claims)
+    next_id_token[0] = jwt.encode(entra_claims, rsa_priv1, algorithm="RS256", headers={"kid": "kid-1"})
     entra_ident = await provider.exchange_code(
         code="ok", redirect_uri="https://mcp.example.com/oauth/oidc/callback", nonce="test-nonce"
     )

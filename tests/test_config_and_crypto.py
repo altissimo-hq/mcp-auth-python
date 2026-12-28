@@ -13,11 +13,10 @@ import pytest
 from mcp.server.mcpserver import MCPServer
 from pydantic import AnyHttpUrl
 
+import altissimo.mcp_auth as mcp_auth_pkg
 from altissimo.mcp_auth import (
     ANTIGRAVITY,
     DEFAULT_REDIRECT_PRESETS,
-    GOOGLE,
-    MIN_SIGNING_KEY_BYTES,
     AllowAll,
     FirestoreRefreshTokenStore,
     InMemoryRefreshTokenStore,
@@ -26,7 +25,7 @@ from altissimo.mcp_auth import (
     StaticClient,
     email_log_id,
 )
-from altissimo.mcp_auth.crypto import KeyRing, validate_signing_key
+from altissimo.mcp_auth.crypto import MIN_SIGNING_KEY_BYTES, KeyRing, validate_signing_key
 from altissimo.mcp_auth.testing import FakeIdentityProvider, OAuthTestClient
 
 KEY_A = "a" * 40
@@ -422,10 +421,20 @@ def test_anti_requirements_branding_and_shared_relay_exclusion():
     assert not (Path(__file__).parent.parent / "src" / "altissimo" / "__init__.py").exists()
     assert (src_root / "py.typed").exists()
 
-    # Shared Google relay origin must never appear in built-in presets.
-    for preset in (ANTIGRAVITY, GOOGLE, DEFAULT_REDIRECT_PRESETS):
+    for preset in (ANTIGRAVITY, DEFAULT_REDIRECT_PRESETS):
         for uri in (*preset.exact_uris, *preset.prefixes):
             assert "oauth-redirect.googleusercontent.com" not in uri
+
+    for removed in (
+        "GOOGLE",
+        "MIN_SIGNING_KEY_BYTES",
+        "OAuthCompatMiddleware",
+        "RedirectPolicy",
+        "build_transport_security",
+        "is_allowed_redirect_uri",
+    ):
+        assert removed not in mcp_auth_pkg.__all__
+        assert not hasattr(mcp_auth_pkg, removed)
 
     assert MIN_SIGNING_KEY_BYTES == 32
     assert isinstance(AnyHttpUrl(BASE_HTTPS), AnyHttpUrl)

@@ -14,6 +14,7 @@ import anyio
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.types import Message
 
+from altissimo.mcp_auth.presets import LOOPBACK_HOSTS
 from altissimo.mcp_auth.types import PolicyUnavailableError, PublicPaths, RefreshTokenStoreError
 
 if TYPE_CHECKING:
@@ -27,7 +28,6 @@ MCP_PATH = "/mcp"
 HEALTH_PATH = "/health"
 _MAX_REGISTER_BODY_BYTES = 16 * 1024
 _MAX_TOKEN_BODY_BYTES = 1024 * 1024
-_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 #: Carries the current HTTP request's User-Agent for safe OAuth rejection logging.
 REQUEST_USER_AGENT: ContextVar[str] = ContextVar("_mcp_auth_request_user_agent", default="")
@@ -35,7 +35,7 @@ REQUEST_USER_AGENT: ContextVar[str] = ContextVar("_mcp_auth_request_user_agent",
 
 def is_loopback_host(host: str) -> bool:
     """Return True if ``host`` is a loopback bind address (``127.0.0.1``, ``localhost``, ``::1``)."""
-    return host.strip().lower().strip("[]") in _LOOPBACK_HOSTS
+    return host.strip().lower().strip("[]") in LOOPBACK_HOSTS
 
 
 def build_transport_security(
@@ -313,6 +313,41 @@ def _append_iss_to_redirect(location: str, *, issuer: str) -> str:
     return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, new_query, parsed.fragment))
 
 
+class _BodyTooLargeError(Exception):
+    pass
+
+
+async def _read_bounded_body(receive: Receive, *, max_bytes: int) -> bytes | None:
+    body_parts: list[bytes] = []
+    total_bytes = 0
+    more_body = True
+    while more_body:
+        event = await receive()
+        if event["type"] == "http.disconnect":
+            return None
+        chunk = event.get("body") or b""
+        total_bytes += len(chunk)
+        if total_bytes > max_bytes:
+            raise _BodyTooLargeError
+        if chunk:
+            body_parts.append(chunk)
+        more_body = bool(event.get("more_body", False))
+    return b"".join(body_parts)
+
+
+def _make_replay_receive(body: bytes, original_receive: Receive) -> Receive:
+    sent_body = False
+
+    async def replay_receive() -> Message:
+        nonlocal sent_body
+        if not sent_body:
+            sent_body = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        return await original_receive()
+
+    return replay_receive
+
+
 class ServiceUnavailableMiddleware:
     """Convert ``PolicyUnavailableError`` and ``RefreshTokenStoreError`` from auth middleware into HTTP 503."""
 
@@ -417,8 +452,13 @@ class OAuthCompatMiddleware:
 
         await self.app(scope, receive, iss_send)
 
-    async def _handle_auth_server_metadata(self, scope: Scope, receive: Receive, send: Send) -> None:
-        # mcp 2.4 build_metadata omits CIMD and RFC 9207 iss flags; inject them into the 200 JSON response.
+    async def _patch_json_metadata_response(
+        self,
+        scope: Scope,
+        receive: Receive,
+        send: Send,
+        patch_fn: Callable[[dict[str, Any]], bool],
+    ) -> None:
         start_message: dict[str, Any] | None = None
         chunks: list[bytes] = []
 
@@ -439,82 +479,53 @@ class OAuthCompatMiddleware:
                             data = json.loads(raw_body.decode("utf-8"))
                         except (UnicodeDecodeError, json.JSONDecodeError):
                             data = None
-                        if isinstance(data, dict):
-                            if self.provider.cimd_enabled and "client_id_metadata_document_supported" not in data:
-                                data["client_id_metadata_document_supported"] = True
-                            if "authorization_response_iss_parameter_supported" not in data:
-                                data["authorization_response_iss_parameter_supported"] = True
+                        if isinstance(data, dict) and patch_fn(data):
                             raw_body = json.dumps(data).encode("utf-8")
                             headers = _set_header(headers, b"content-length", str(len(raw_body)).encode("ascii"))
                     await send({**start_message, "headers": headers})
                     await send({"type": "http.response.body", "body": raw_body, "more_body": False})
 
         await self.app(scope, receive, buffering_send)
+
+    async def _handle_auth_server_metadata(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # mcp 2.4 omits CIMD and RFC 9207 iss flags from /.well-known/oauth-authorization-server.
+        def _patch(data: dict[str, Any]) -> bool:
+            changed = False
+            if self.provider.cimd_enabled and "client_id_metadata_document_supported" not in data:
+                data["client_id_metadata_document_supported"] = True
+                changed = True
+            if "authorization_response_iss_parameter_supported" not in data:
+                data["authorization_response_iss_parameter_supported"] = True
+                changed = True
+            return changed
+
+        await self._patch_json_metadata_response(scope, receive, send, _patch)
 
     async def _handle_protected_resource_metadata(self, scope: Scope, receive: Receive, send: Send) -> None:
-        # mcp 2.4 streamable_http_app omits resource_name when calling create_protected_resource_routes.
-        start_message: dict[str, Any] | None = None
-        chunks: list[bytes] = []
+        # mcp 2.4 omits resource_name from protected resource metadata responses.
+        def _patch(data: dict[str, Any]) -> bool:
+            server_name = getattr(self.provider, "server_name", None)
+            if server_name and "resource_name" not in data:
+                data["resource_name"] = server_name
+                return True
+            return False
 
-        async def buffering_send(message: Any) -> None:
-            nonlocal start_message
-            if message["type"] == "http.response.start":
-                start_message = dict(message)
-            elif message["type"] == "http.response.body":
-                chunk = message.get("body") or b""
-                if chunk:
-                    chunks.append(chunk)
-                if not message.get("more_body", False) and start_message is not None:
-                    raw_body = b"".join(chunks)
-                    status = int(start_message.get("status", 200))
-                    headers = list(start_message.get("headers") or [])
-                    if status == 200:
-                        try:
-                            data = json.loads(raw_body.decode("utf-8"))
-                        except (UnicodeDecodeError, json.JSONDecodeError):
-                            data = None
-                        server_name = getattr(self.provider, "server_name", None)
-                        if isinstance(data, dict) and server_name and "resource_name" not in data:
-                            data["resource_name"] = server_name
-                            raw_body = json.dumps(data).encode("utf-8")
-                            headers = _set_header(headers, b"content-length", str(len(raw_body)).encode("ascii"))
-                    await send({**start_message, "headers": headers})
-                    await send({"type": "http.response.body", "body": raw_body, "more_body": False})
-
-        await self.app(scope, receive, buffering_send)
+        await self._patch_json_metadata_response(scope, receive, send, _patch)
 
     async def _handle_register(self, scope: Scope, receive: Receive, send: Send, user_agent: str) -> None:
-        body_parts: list[bytes] = []
-        total_bytes = 0
-        more_body = True
-        while more_body:
-            event = await receive()
-            if event["type"] == "http.disconnect":
-                return
-            chunk = event.get("body") or b""
-            total_bytes += len(chunk)
-            if total_bytes > _MAX_REGISTER_BODY_BYTES:
-                logger.warning("Rejected POST /register (HTTP 413): body too large (user_agent=%r)", user_agent)
-                await _send_oauth_error(
-                    send,
-                    413,
-                    "invalid_client_metadata",
-                    f"Registration request body exceeds {_MAX_REGISTER_BODY_BYTES} bytes",
-                )
-                return
-            if chunk:
-                body_parts.append(chunk)
-            more_body = bool(event.get("more_body", False))
-
-        raw_body = b"".join(body_parts)
-        sent_body = False
-
-        async def replay_receive() -> Message:
-            nonlocal sent_body
-            if not sent_body:
-                sent_body = True
-                return {"type": "http.request", "body": raw_body, "more_body": False}
-            return await receive()
+        try:
+            raw_body = await _read_bounded_body(receive, max_bytes=_MAX_REGISTER_BODY_BYTES)
+        except _BodyTooLargeError:
+            logger.warning("Rejected POST /register (HTTP 413): body too large (user_agent=%r)", user_agent)
+            await _send_oauth_error(
+                send,
+                413,
+                "invalid_client_metadata",
+                f"Registration request body exceeds {_MAX_REGISTER_BODY_BYTES} bytes",
+            )
+            return
+        if raw_body is None:
+            return
 
         status_code = 200
         error_chunks: list[bytes] = []
@@ -538,7 +549,7 @@ class OAuthCompatMiddleware:
                         )
             await send(message)
 
-        await self.app(scope, replay_receive, logging_send)
+        await self.app(scope, _make_replay_receive(raw_body, receive), logging_send)
 
     async def _handle_client_auth_post(
         self,
@@ -549,25 +560,15 @@ class OAuthCompatMiddleware:
         *,
         path: str,
     ) -> None:
-        # Buffer request body to normalize Basic/form client credentials while keeping secrets out of logs.
-        body_parts: list[bytes] = []
-        total_bytes = 0
-        more_body = True
-        while more_body:
-            event = await receive()
-            if event["type"] == "http.disconnect":
-                return
-            chunk = event.get("body") or b""
-            total_bytes += len(chunk)
-            if total_bytes > _MAX_TOKEN_BODY_BYTES:
-                logger.warning("Rejected POST %s (HTTP 413): body too large (user_agent=%r)", path, user_agent)
-                await _send_oauth_error(send, 413, "invalid_request", "Request body too large")
-                return
-            if chunk:
-                body_parts.append(chunk)
-            more_body = bool(event.get("more_body", False))
-
-        raw_body = b"".join(body_parts)
+        # Never log raw_body or Authorization: they carry client secrets.
+        try:
+            raw_body = await _read_bounded_body(receive, max_bytes=_MAX_TOKEN_BODY_BYTES)
+        except _BodyTooLargeError:
+            logger.warning("Rejected POST %s (HTTP 413): body too large (user_agent=%r)", path, user_agent)
+            await _send_oauth_error(send, 413, "invalid_request", "Request body too large")
+            return
+        if raw_body is None:
+            return
         raw_headers = list(scope.get("headers") or [])
         auth_header = _get_header(raw_headers, b"authorization")
         content_type = _get_header(raw_headers, b"content-type").split(";", 1)[0].strip().lower()
@@ -702,15 +703,6 @@ class OAuthCompatMiddleware:
 
         forwarded_scope: Scope = {**scope, "headers": forwarded_headers} if headers_changed else scope
 
-        sent_body = False
-
-        async def replay_receive() -> Message:
-            nonlocal sent_body
-            if not sent_body:
-                sent_body = True
-                return {"type": "http.request", "body": forwarded_body, "more_body": False}
-            return await receive()
-
         status_code = 200
         error_chunks: list[bytes] = []
 
@@ -736,4 +728,4 @@ class OAuthCompatMiddleware:
                     )
             await send(message)
 
-        await self.app(forwarded_scope, replay_receive, logging_send)
+        await self.app(forwarded_scope, _make_replay_receive(forwarded_body, receive), logging_send)

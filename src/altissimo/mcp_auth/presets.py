@@ -9,7 +9,7 @@ from urllib.parse import SplitResult, unquote, urlsplit
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
 @dataclass(frozen=True)
@@ -67,8 +67,6 @@ ANTIGRAVITY = RedirectPreset(
     ),
 )
 
-GOOGLE = ANTIGRAVITY
-
 LOOPBACK = RedirectPreset(allow_loopback=True)
 
 DEFAULT_REDIRECT_PRESETS = CLAUDE | CHATGPT | ANTIGRAVITY | LOOPBACK
@@ -105,7 +103,7 @@ def is_loopback_http_uri(uri: str) -> bool:
     parsed = urlsplit(uri)
     if parsed.scheme.lower() != "http":
         return False
-    if parsed.hostname not in _LOOPBACK_HOSTS:
+    if parsed.hostname not in LOOPBACK_HOSTS:
         return False
     if parsed.fragment or parsed.username is not None or parsed.password is not None:
         return False
@@ -128,7 +126,7 @@ def is_structurally_safe_redirect_uri(uri: str) -> bool:
     scheme = parsed.scheme.lower()
     if scheme == "https" and parsed.netloc and parsed.hostname:
         return True
-    return scheme == "http" and parsed.hostname in _LOOPBACK_HOSTS
+    return scheme == "http" and parsed.hostname in LOOPBACK_HOSTS
 
 
 def validate_redirect_uri_structure(uri: str) -> str:
