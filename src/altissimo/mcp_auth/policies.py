@@ -9,7 +9,7 @@ from typing import Any, Protocol
 
 import anyio
 
-from altissimo.mcp_auth.types import Identity, PolicyDecision, SyncRunner
+from altissimo.mcp_auth.types import Identity, PolicyDecision, PolicyUnavailableError, SyncRunner
 
 PolicyResult = bool | PolicyDecision
 PolicyCallable = Callable[[Identity], PolicyResult | Awaitable[PolicyResult]]
@@ -32,8 +32,26 @@ def normalize_policy_result(result: PolicyResult) -> PolicyDecision:
 async def _run_sync(fn: Callable[[], Any]) -> Any:
     runner = _CURRENT_SYNC_RUNNER.get()
     if runner is not None:
-        return await runner(fn)
+        result = runner(fn)
+        if inspect.isawaitable(result):
+            return await result
+        if callable(result):
+            awaited = result()
+            if inspect.isawaitable(awaited):
+                return await awaited
+            return awaited
+        return result
     return await anyio.to_thread.run_sync(fn)
+
+
+def _is_skipped_hook(policy: AccessPolicy, method: str) -> bool:
+    if not isinstance(policy, CallablePolicy):
+        return False
+    if method == "check_refresh":
+        return policy._on_refresh is None
+    if method == "check_access":
+        return policy._on_access is None
+    return False
 
 
 class AccessPolicy(Protocol):
@@ -271,6 +289,8 @@ class AllOf(_CombinablePolicy):
     async def _evaluate(self, method: str, identity: Identity) -> PolicyDecision:
         decisions: list[PolicyDecision] = []
         for policy in self.policies:
+            if _is_skipped_hook(policy, method):
+                continue
             fn = getattr(policy, method)
             decision = normalize_policy_result(await fn(identity))
             if not decision.allowed:
@@ -301,13 +321,24 @@ class AnyOf(_CombinablePolicy):
         self.policies: tuple[AccessPolicy, ...] = tuple(policies)
 
     async def _evaluate(self, method: str, identity: Identity) -> PolicyDecision:
+        participating = [p for p in self.policies if not _is_skipped_hook(p, method)]
+        if not participating:
+            return PolicyDecision(allowed=True)
         last_denial: PolicyDecision | None = None
-        for policy in self.policies:
+        first_outage: PolicyUnavailableError | None = None
+        for policy in participating:
             fn = getattr(policy, method)
-            decision = normalize_policy_result(await fn(identity))
+            try:
+                decision = normalize_policy_result(await fn(identity))
+            except PolicyUnavailableError as err:
+                if first_outage is None:
+                    first_outage = err
+                continue
             if decision.allowed:
                 return decision
             last_denial = decision
+        if first_outage is not None:
+            raise first_outage
         return last_denial or PolicyDecision(allowed=False, reason="Account is not authorized")
 
     async def check_sign_in(self, identity: Identity) -> PolicyDecision:

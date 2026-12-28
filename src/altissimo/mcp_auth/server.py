@@ -45,6 +45,7 @@ from altissimo.mcp_auth.http import (
     REQUEST_USER_AGENT,
     HealthMiddleware,
     OAuthCompatMiddleware,
+    ServiceUnavailableMiddleware,
     build_public_paths,
     build_transport_security,
     is_loopback_host,
@@ -59,6 +60,7 @@ from altissimo.mcp_auth.policies import (
     AllOf,
     AllowEmails,
     AnyOf,
+    _run_sync,
     normalize_policy_result,
 )
 from altissimo.mcp_auth.presets import (
@@ -977,6 +979,12 @@ class _OAuthServerProvider(OAuthAuthorizationServerProvider[AuthorizationCode, R
 
         try:
             decision = await self._auth._evaluate_policy("access", identity)
+        except PolicyUnavailableError:
+            logger.warning(
+                "Access policy backend unavailable for email_hash=%s; returning 503",
+                self._auth.email_log_id(identity.email),
+            )
+            raise
         except Exception:
             logger.warning(
                 "Access policy check failed for email_hash=%s; failing closed",
@@ -1054,7 +1062,8 @@ class MCPAuth:
         refresh_grace_seconds: Reuse grace window for concurrent refreshes (0-300, default 60).
         max_session_days: Absolute session cap across refreshes in days (>=1, default 90).
         sync_runner: Executor for synchronous ``CallablePolicy`` and ``on_event`` callables
-            (defaults to ``anyio.to_thread.run_sync``; Django hosts can pass ``asgiref.sync.sync_to_async``).
+            (defaults to ``anyio.to_thread.run_sync``). Accepts either an awaitable runner
+            ``(fn) -> awaitable`` or a wrapper factory such as ``asgiref.sync.sync_to_async``.
         on_event: Optional structured secret-free audit event callback.
         error_page_support_text: Optional extra support text rendered on browser error pages.
         clock: Optional epoch clock ``() -> float`` for deterministic tests.
@@ -1435,6 +1444,7 @@ class MCPAuth:
             transport_security=effective_ts,
             host=host,
         )
+        inner.add_middleware(ServiceUnavailableMiddleware)
         inner.add_exception_handler(RefreshTokenStoreError, _handle_service_unavailable)
         inner.add_exception_handler(PolicyUnavailableError, _handle_service_unavailable)
         inner.add_exception_handler(TokenSizeError, _handle_token_size_error)
@@ -1763,7 +1773,11 @@ class MCPAuth:
                 await self.on_event(event)
             else:
                 callback = self.on_event
-                result = await self.sync_runner(lambda: callback(event))
+                token = _CURRENT_SYNC_RUNNER.set(self.sync_runner)
+                try:
+                    result = await _run_sync(lambda: callback(event))
+                finally:
+                    _CURRENT_SYNC_RUNNER.reset(token)
                 if inspect.isawaitable(result):
                     await result
         except Exception:

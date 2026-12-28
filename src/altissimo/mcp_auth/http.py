@@ -14,7 +14,7 @@ import anyio
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.types import Message
 
-from altissimo.mcp_auth.types import PublicPaths
+from altissimo.mcp_auth.types import PolicyUnavailableError, PublicPaths, RefreshTokenStoreError
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -302,6 +302,37 @@ def _append_iss_to_redirect(location: str, *, issuer: str) -> str:
     return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, new_query, parsed.fragment))
 
 
+class ServiceUnavailableMiddleware:
+    """Convert ``PolicyUnavailableError`` and ``RefreshTokenStoreError`` from auth middleware into HTTP 503."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        response_started = False
+
+        async def _send(message: Message) -> None:
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, _send)
+        except (PolicyUnavailableError, RefreshTokenStoreError):
+            if response_started:
+                raise
+            await _send_oauth_error(
+                send,
+                503,
+                "temporarily_unavailable",
+                "Authentication backend is temporarily unavailable; please retry.",
+            )
+
+
 class OAuthCompatMiddleware:
     """ASGI wrapper for AS metadata flags, DCR caps, dual Basic/form client auth, RFC 9207 ``iss``, and safe logs."""
 
@@ -319,22 +350,39 @@ class OAuthCompatMiddleware:
         ua_token = REQUEST_USER_AGENT.set(user_agent)
         path = str(scope.get("path", ""))
         method = str(scope.get("method", "GET")).upper()
+        response_started = False
+
+        async def tracking_send(message: Message) -> None:
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
         try:
             if path in ("/token", "/revoke") and method == "POST":
-                await self._handle_client_auth_post(scope, receive, send, user_agent, path=path)
+                await self._handle_client_auth_post(scope, receive, tracking_send, user_agent, path=path)
             elif path == "/register" and method == "POST":
-                await self._handle_register(scope, receive, send, user_agent)
+                await self._handle_register(scope, receive, tracking_send, user_agent)
             elif path == "/authorize" and method in ("GET", "POST"):
-                await self._handle_authorize_iss(scope, receive, send)
+                await self._handle_authorize_iss(scope, receive, tracking_send)
             elif method == "GET" and path == "/.well-known/oauth-authorization-server":
-                await self._handle_auth_server_metadata(scope, receive, send)
+                await self._handle_auth_server_metadata(scope, receive, tracking_send)
             elif method == "GET" and (
                 path == "/.well-known/oauth-protected-resource"
                 or path.startswith("/.well-known/oauth-protected-resource/")
             ):
-                await self._handle_protected_resource_metadata(scope, receive, send)
+                await self._handle_protected_resource_metadata(scope, receive, tracking_send)
             else:
-                await self.app(scope, receive, send)
+                await self.app(scope, receive, tracking_send)
+        except (PolicyUnavailableError, RefreshTokenStoreError):
+            if response_started:
+                raise
+            await _send_oauth_error(
+                send,
+                503,
+                "temporarily_unavailable",
+                "Authentication backend is temporarily unavailable; please retry.",
+            )
         finally:
             REQUEST_USER_AGENT.reset(ua_token)
 

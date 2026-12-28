@@ -11,7 +11,7 @@ from altissimo.mcp_auth.presets import validate_redirect_uri_structure
 
 T = TypeVar("T")
 
-SyncRunner = Callable[[Callable[[], T]], Awaitable[T]]
+SyncRunner = Callable[..., Any]
 ConsentMode = Literal["always", "auto", "never"]
 RefreshRotateOutcome = Literal["ok", "reused", "unknown"]
 TokenAuthMethod = Literal["none", "client_secret_post", "client_secret_basic"]

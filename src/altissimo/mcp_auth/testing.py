@@ -24,7 +24,22 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
     from altissimo.mcp_auth.identity import IdentityProvider
+    from altissimo.mcp_auth.server import MCPAuth
     from altissimo.mcp_auth.stores import RefreshTokenStore
+
+__all__ = [
+    "FakeIdentityProvider",
+    "OAuthTestClient",
+    "RecordedAuthCall",
+    "RecordedExchangeCall",
+    "assert_identity_provider_contract",
+    "assert_refresh_store_contract",
+]
+
+
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        raise AssertionError(message)
 
 
 @dataclass
@@ -152,19 +167,30 @@ class OAuthTestClient:
         self,
         app: Any,
         *,
-        base_url: str = "https://mcp.example.com",
-        mcp_path: str = "/mcp",
-        provider_name: str = "fake",
+        auth: MCPAuth | None = None,
+        base_url: str | None = None,
+        mcp_path: str | None = None,
+        provider_name: str | None = None,
     ) -> None:
         self.app = app
-        self.base_url = base_url.rstrip("/")
-        self.mcp_path = mcp_path
-        self.provider_name = provider_name
+        resolved_base = (
+            base_url if base_url is not None else (auth.base_url if auth is not None else "https://mcp.example.com")
+        )
+        resolved_path = mcp_path if mcp_path is not None else (auth.mcp_path if auth is not None else "/mcp")
+        resolved_provider = (
+            provider_name
+            if provider_name is not None
+            else (auth.identity_provider.name if auth is not None else "fake")
+        )
+        self.base_url = resolved_base.rstrip("/")
+        self.mcp_path = resolved_path
+        self.provider_name = resolved_provider
         self._tc: TestClient | None = None
         self.client_id: str | None = None
         self.client_secret: str | None = None
         self.access_token: str | None = None
         self.refresh_token: str | None = None
+        self.session_id: str | None = None
 
     @property
     def http(self) -> TestClient:
@@ -203,7 +229,7 @@ class OAuthTestClient:
         if scope is not None:
             body["scope"] = scope
         resp = self.http.post("/register", json=body)
-        assert resp.status_code == 201, f"DCR failed ({resp.status_code}): {resp.text}"
+        _require(resp.status_code == 201, f"DCR failed ({resp.status_code}): {resp.text}")
         data: dict[str, Any] = resp.json()
         self.client_id = data["client_id"]
         self.client_secret = data.get("client_secret")
@@ -250,13 +276,13 @@ class OAuthTestClient:
             auth_params["resource"] = resource
 
         auth_resp = self.http.get("/authorize", params=auth_params, follow_redirects=False)
-        assert auth_resp.status_code == 302, f"/authorize failed ({auth_resp.status_code}): {auth_resp.text}"
+        _require(auth_resp.status_code == 302, f"/authorize failed ({auth_resp.status_code}): {auth_resp.text}")
         next_loc = auth_resp.headers["location"]
         parsed_next = urlparse(next_loc)
 
         if parsed_next.path == "/oauth/consent":
             consent_page = self.http.get(next_loc, follow_redirects=False)
-            assert consent_page.status_code == 200, f"GET /oauth/consent failed: {consent_page.text}"
+            _require(consent_page.status_code == 200, f"GET /oauth/consent failed: {consent_page.text}")
             state_val = _extract_input_value(consent_page.text, "state")
             csrf_val = _extract_input_value(consent_page.text, "csrf_hash")
             approve_resp = self.http.post(
@@ -264,11 +290,11 @@ class OAuthTestClient:
                 data={"state": state_val, "csrf_hash": csrf_val, "decision": "approve"},
                 follow_redirects=False,
             )
-            assert approve_resp.status_code == 302, f"POST /oauth/consent failed: {approve_resp.text}"
+            _require(approve_resp.status_code == 302, f"POST /oauth/consent failed: {approve_resp.text}")
             upstream_loc = approve_resp.headers["location"]
         elif parsed_next.path == "/oauth/start":
             start_resp = self.http.get(next_loc, follow_redirects=False)
-            assert start_resp.status_code == 302, f"GET /oauth/start failed: {start_resp.text}"
+            _require(start_resp.status_code == 302, f"GET /oauth/start failed: {start_resp.text}")
             upstream_loc = start_resp.headers["location"]
         else:
             raise AssertionError(f"Unexpected /authorize redirect target: {next_loc}")
@@ -281,13 +307,13 @@ class OAuthTestClient:
             params={"code": upstream_code, "state": upstream_state},
             follow_redirects=False,
         )
-        assert cb_resp.status_code == 302, f"Upstream callback failed ({cb_resp.status_code}): {cb_resp.text}"
+        _require(cb_resp.status_code == 302, f"Upstream callback failed ({cb_resp.status_code}): {cb_resp.text}")
         cb_loc = cb_resp.headers["location"]
         cb_qs = parse_qs(urlparse(cb_loc).query)
         if "error" in cb_qs:
             raise AssertionError(f"Callback returned OAuth error: {cb_qs}")
-        assert cb_qs.get("state") == [client_state]
-        assert cb_qs.get("iss") == [self.base_url]
+        _require(cb_qs.get("state") == [client_state], f"Callback state mismatch: {cb_qs.get('state')}")
+        _require(cb_qs.get("iss") == [self.base_url], f"Callback iss mismatch: {cb_qs.get('iss')}")
         auth_code = cb_qs["code"][0]
 
         token_form: dict[str, str] = {
@@ -300,10 +326,11 @@ class OAuthTestClient:
         if client_secret is not None:
             token_form["client_secret"] = client_secret
         token_resp = self.http.post("/token", data=token_form)
-        assert token_resp.status_code == 200, f"/token failed ({token_resp.status_code}): {token_resp.text}"
+        _require(token_resp.status_code == 200, f"/token failed ({token_resp.status_code}): {token_resp.text}")
         tokens: dict[str, Any] = token_resp.json()
         self.access_token = tokens["access_token"]
         self.refresh_token = tokens.get("refresh_token")
+        self.session_id = None
         return tokens
 
     def refresh(
@@ -318,19 +345,19 @@ class OAuthTestClient:
         rt = refresh_token or self.refresh_token
         cid = client_id or self.client_id
         csec = client_secret if client_secret is not None else self.client_secret
-        assert rt, "Call authenticate() first or pass refresh_token"
-        assert cid, "Call authenticate() first or pass client_id"
+        _require(bool(rt), "Call authenticate() first or pass refresh_token")
+        _require(bool(cid), "Call authenticate() first or pass client_id")
         form: dict[str, str] = {
             "grant_type": "refresh_token",
-            "refresh_token": rt,
-            "client_id": cid,
+            "refresh_token": str(rt),
+            "client_id": str(cid),
         }
         if csec is not None:
             form["client_secret"] = csec
         if scope is not None:
             form["scope"] = scope
         resp = self.http.post("/token", data=form)
-        assert resp.status_code == 200, f"Refresh failed ({resp.status_code}): {resp.text}"
+        _require(resp.status_code == 200, f"Refresh failed ({resp.status_code}): {resp.text}")
         tokens: dict[str, Any] = resp.json()
         self.access_token = tokens["access_token"]
         self.refresh_token = tokens.get("refresh_token")
@@ -348,27 +375,30 @@ class OAuthTestClient:
         tok = token or self.refresh_token
         cid = client_id or self.client_id
         csec = client_secret if client_secret is not None else self.client_secret
-        assert tok, "Call authenticate() first or pass token"
-        assert cid, "Call authenticate() first or pass client_id"
+        _require(bool(tok), "Call authenticate() first or pass token")
+        _require(bool(cid), "Call authenticate() first or pass client_id")
         form: dict[str, str] = {
-            "token": tok,
+            "token": str(tok),
             "token_type_hint": token_type_hint,
-            "client_id": cid,
+            "client_id": str(cid),
         }
         if csec is not None:
             form["client_secret"] = csec
         resp = self.http.post("/revoke", data=form)
         return resp.status_code
 
-    def rpc(
-        self,
-        method: str,
-        params: Mapping[str, Any] | None = None,
-        *,
-        access_token: str | None = None,
-        request_id: int = 1,
-    ) -> dict[str, Any]:
-        """Send a JSON-RPC request to the Streamable HTTP MCP endpoint and return the parsed response."""
+    def initialize(self, *, access_token: str | None = None) -> dict[str, Any]:
+        """Run the MCP ``initialize`` + ``notifications/initialized`` handshake and track ``Mcp-Session-Id``."""
+        self.session_id = None
+        result = self.rpc(
+            "initialize",
+            {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "OAuthTestClient", "version": "0.1.0"},
+            },
+            access_token=access_token,
+        )
         token = access_token or self.access_token
         headers = {
             "Accept": "application/json, text/event-stream",
@@ -377,11 +407,54 @@ class OAuthTestClient:
         }
         if token is not None:
             headers["Authorization"] = f"Bearer {token}"
+        if self.session_id is not None:
+            headers["Mcp-Session-Id"] = self.session_id
+        self.http.post(
+            self.mcp_path,
+            json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+            headers=headers,
+        )
+        return result
+
+    def rpc(
+        self,
+        method: str,
+        params: Mapping[str, Any] | None = None,
+        *,
+        access_token: str | None = None,
+        session_id: str | None = None,
+        request_id: int = 1,
+    ) -> dict[str, Any]:
+        """Send a JSON-RPC request to the Streamable HTTP MCP endpoint and return the parsed response."""
+        token = access_token or self.access_token
+        effective_session = session_id if session_id is not None else self.session_id
+        headers = {
+            "Accept": "application/json, text/event-stream",
+            "Content-Type": "application/json",
+            "MCP-Protocol-Version": "2025-11-25",
+        }
+        if token is not None:
+            headers["Authorization"] = f"Bearer {token}"
+        if effective_session is not None:
+            headers["Mcp-Session-Id"] = effective_session
         payload: dict[str, Any] = {"jsonrpc": "2.0", "id": request_id, "method": method}
         if params is not None:
             payload["params"] = dict(params)
         resp = self.http.post(self.mcp_path, json=payload, headers=headers)
-        assert resp.status_code == 200, f"MCP RPC {method!r} failed ({resp.status_code}): {resp.text}"
+        if (
+            resp.status_code == 400
+            and method != "initialize"
+            and effective_session is None
+            and "session" in resp.text.lower()
+        ):
+            self.initialize(access_token=token)
+            if self.session_id is not None:
+                headers["Mcp-Session-Id"] = self.session_id
+            resp = self.http.post(self.mcp_path, json=payload, headers=headers)
+        _require(resp.status_code == 200, f"MCP RPC {method!r} failed ({resp.status_code}): {resp.text}")
+        returned_session = resp.headers.get("mcp-session-id")
+        if returned_session and session_id is None:
+            self.session_id = returned_session
         content_type = resp.headers.get("content-type", "")
         if "text/event-stream" in content_type:
             import json
@@ -402,14 +475,16 @@ class OAuthTestClient:
         arguments: Mapping[str, Any] | None = None,
         *,
         access_token: str | None = None,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         """Call an MCP tool via ``tools/call`` and return the JSON-RPC result object."""
         response = self.rpc(
             "tools/call",
             {"name": name, "arguments": dict(arguments or {})},
             access_token=access_token,
+            session_id=session_id,
         )
-        assert "result" in response, f"Tool call {name!r} returned error: {response}"
+        _require("result" in response, f"Tool call {name!r} returned error: {response}")
         return dict(response["result"])
 
 
@@ -424,8 +499,7 @@ async def assert_identity_provider_contract(
     invalid_code: str | None = None,
 ) -> Identity:
     """Verify that a custom ``IdentityProvider`` conforms to the ``altissimo.mcp_auth`` contract."""
-    assert isinstance(provider.name, str)
-    assert provider.name.strip()
+    _require(isinstance(provider.name, str) and bool(provider.name.strip()), "provider.name must be a non-empty string")
     state = "contract-state-123"
     url = await provider.build_authorize_url(
         state=state,
@@ -434,11 +508,14 @@ async def assert_identity_provider_contract(
         nonce=nonce,
     )
     parsed = urlparse(url)
-    assert parsed.scheme in ("https", "http")
-    assert parsed.netloc
+    _require(parsed.scheme in ("https", "http"), f"build_authorize_url returned unsupported scheme: {parsed.scheme!r}")
+    _require(bool(parsed.netloc), f"build_authorize_url returned URL without host: {url!r}")
     qs = parse_qs(parsed.query)
-    assert qs.get("state") == [state]
-    assert qs.get("redirect_uri") == [redirect_uri]
+    _require(qs.get("state") == [state], f"build_authorize_url state mismatch: {qs.get('state')!r}")
+    _require(
+        qs.get("redirect_uri") == [redirect_uri],
+        f"build_authorize_url redirect_uri mismatch: {qs.get('redirect_uri')!r}",
+    )
 
     identity = await provider.exchange_code(
         code=valid_code,
@@ -446,13 +523,21 @@ async def assert_identity_provider_contract(
         code_verifier=code_verifier,
         nonce=nonce,
     )
-    assert isinstance(identity, Identity)
-    assert identity.provider == provider.name
-    assert isinstance(identity.subject, str)
-    assert identity.subject.strip()
-    assert isinstance(identity.email_verified, bool)
+    _require(isinstance(identity, Identity), f"exchange_code must return Identity, got {type(identity).__name__}")
+    _require(
+        identity.provider == provider.name,
+        f"identity.provider ({identity.provider!r}) must match provider.name ({provider.name!r})",
+    )
+    _require(
+        isinstance(identity.subject, str) and bool(identity.subject.strip()),
+        "identity.subject must be a non-empty string",
+    )
+    _require(isinstance(identity.email_verified, bool), "identity.email_verified must be a bool")
     if identity.email is not None:
-        assert identity.email == identity.email.strip().lower()
+        _require(
+            identity.email == identity.email.strip().lower(),
+            f"identity.email must be stripped lowercase, got {identity.email!r}",
+        )
 
     if invalid_code is not None:
         try:
@@ -486,7 +571,6 @@ async def assert_refresh_store_contract(
     grace = 60
     store = store_factory(clock, grace)
 
-    # 1. Create family and reject duplicate family_id with FamilyAlreadyExistsError.
     fam = "family_contract_0001"
     await store.create_family(family_id=fam, client_id="client-a", jti="jti-1", expires_at=int(now[0]) + 3600)
     try:
@@ -496,7 +580,6 @@ async def assert_refresh_store_contract(
     else:
         raise AssertionError("create_family must raise FamilyAlreadyExistsError if family_id already exists")
 
-    # 2. Unknown family returns "unknown".
     unknown = await store.rotate_family(
         family_id="family_missing_9999",
         client_id="client-a",
@@ -504,9 +587,8 @@ async def assert_refresh_store_contract(
         new_jti="jti-2",
         expires_at=int(now[0]) + 3600,
     )
-    assert unknown.outcome == "unknown"
+    _require(unknown.outcome == "unknown", f"unknown family must return outcome='unknown', got {unknown!r}")
 
-    # 3. Normal rotation advances current_jti.
     r1 = await store.rotate_family(
         family_id=fam,
         client_id="client-a",
@@ -514,10 +596,8 @@ async def assert_refresh_store_contract(
         new_jti="jti-2",
         expires_at=int(now[0]) + 3600,
     )
-    assert r1.outcome == "ok"
-    assert r1.active_jti == "jti-2"
+    _require(r1.outcome == "ok" and r1.active_jti == "jti-2", f"rotation failed to advance current_jti: {r1!r}")
 
-    # 4. Presenting previous_jti within grace window returns active current_jti without rotating again.
     now[0] += 30
     r_grace = await store.rotate_family(
         family_id=fam,
@@ -526,10 +606,11 @@ async def assert_refresh_store_contract(
         new_jti="jti-should-not-use",
         expires_at=int(now[0]) + 3600,
     )
-    assert r_grace.outcome == "ok"
-    assert r_grace.active_jti == "jti-2"
+    _require(
+        r_grace.outcome == "ok" and r_grace.active_jti == "jti-2",
+        f"grace-window retry must return active_jti='jti-2' without rotating: {r_grace!r}",
+    )
 
-    # 5. Concurrent rotations serialize cleanly (one advances, sibling hits grace window with same active_jti).
     fam_conc = "family_concurrent_0002"
     await store.create_family(family_id=fam_conc, client_id="client-a", jti="c-1", expires_at=int(now[0]) + 3600)
     results: list[Any] = []
@@ -547,12 +628,13 @@ async def assert_refresh_store_contract(
     async with anyio.create_task_group() as tg:
         tg.start_soon(_worker, "c-2a")
         tg.start_soon(_worker, "c-2b")
-    assert len(results) == 2
-    assert all(r.outcome == "ok" for r in results)
-    assert results[0].active_jti == results[1].active_jti
-    assert results[0].active_jti in ("c-2a", "c-2b")
+    _require(len(results) == 2, f"expected 2 concurrent rotation results, got {len(results)}")
+    _require(all(r.outcome == "ok" for r in results), f"concurrent rotations must succeed via grace: {results!r}")
+    _require(
+        results[0].active_jti == results[1].active_jti and results[0].active_jti in ("c-2a", "c-2b"),
+        f"concurrent rotations must agree on one active_jti: {results!r}",
+    )
 
-    # 6. Presenting previous_jti AFTER grace window revokes the family ("reused").
     now[0] += grace + 10
     r_late = await store.rotate_family(
         family_id=fam,
@@ -561,8 +643,7 @@ async def assert_refresh_store_contract(
         new_jti="jti-3",
         expires_at=int(now[0]) + 3600,
     )
-    assert r_late.outcome == "reused"
-    # Even the legitimate current_jti is now rejected because the family was revoked.
+    _require(r_late.outcome == "reused", f"previous_jti after grace must return 'reused', got {r_late!r}")
     r_after_revoke = await store.rotate_family(
         family_id=fam,
         client_id="client-a",
@@ -570,9 +651,11 @@ async def assert_refresh_store_contract(
         new_jti="jti-4",
         expires_at=int(now[0]) + 3600,
     )
-    assert r_after_revoke.outcome == "reused"
+    _require(
+        r_after_revoke.outcome == "reused",
+        f"current_jti must be rejected after reuse revocation, got {r_after_revoke!r}",
+    )
 
-    # 7. Presenting an arbitrary stale JTI revokes the family.
     fam_stale = "family_stale_0003"
     await store.create_family(family_id=fam_stale, client_id="client-a", jti="s-1", expires_at=int(now[0]) + 3600)
     r_stale = await store.rotate_family(
@@ -582,7 +665,7 @@ async def assert_refresh_store_contract(
         new_jti="s-2",
         expires_at=int(now[0]) + 3600,
     )
-    assert r_stale.outcome == "reused"
+    _require(r_stale.outcome == "reused", f"stale jti must return 'reused', got {r_stale!r}")
     r_stale_follow = await store.rotate_family(
         family_id=fam_stale,
         client_id="client-a",
@@ -590,9 +673,11 @@ async def assert_refresh_store_contract(
         new_jti="s-3",
         expires_at=int(now[0]) + 3600,
     )
-    assert r_stale_follow.outcome == "reused"
+    _require(
+        r_stale_follow.outcome == "reused",
+        f"family must stay revoked after stale jti detection, got {r_stale_follow!r}",
+    )
 
-    # 8. Client ID mismatch revokes the family and returns "reused".
     fam_mismatch = "family_mismatch_0004"
     await store.create_family(family_id=fam_mismatch, client_id="client-a", jti="m-1", expires_at=int(now[0]) + 3600)
     r_mis = await store.rotate_family(
@@ -602,7 +687,7 @@ async def assert_refresh_store_contract(
         new_jti="m-2",
         expires_at=int(now[0]) + 3600,
     )
-    assert r_mis.outcome == "reused"
+    _require(r_mis.outcome == "reused", f"client_id mismatch must return 'reused', got {r_mis!r}")
     r_mis_follow = await store.rotate_family(
         family_id=fam_mismatch,
         client_id="client-a",
@@ -610,9 +695,11 @@ async def assert_refresh_store_contract(
         new_jti="m-3",
         expires_at=int(now[0]) + 3600,
     )
-    assert r_mis_follow.outcome == "reused"
+    _require(
+        r_mis_follow.outcome == "reused",
+        f"family must stay revoked after client_id mismatch, got {r_mis_follow!r}",
+    )
 
-    # 9. Expiry returns "unknown".
     fam_exp = "family_expired_0005"
     await store.create_family(family_id=fam_exp, client_id="client-a", jti="e-1", expires_at=int(now[0]) + 60)
     now[0] += 61
@@ -623,9 +710,8 @@ async def assert_refresh_store_contract(
         new_jti="e-2",
         expires_at=int(now[0]) + 3600,
     )
-    assert r_exp.outcome == "unknown"
+    _require(r_exp.outcome == "unknown", f"expired family must return 'unknown', got {r_exp!r}")
 
-    # 10. revoke_family is idempotent and revokes active families.
     fam_rev = "family_revoke_0006"
     await store.create_family(family_id=fam_rev, client_id="client-a", jti="r-1", expires_at=int(now[0]) + 3600)
     await store.revoke_family(family_id=fam_rev)
@@ -638,4 +724,4 @@ async def assert_refresh_store_contract(
         new_jti="r-2",
         expires_at=int(now[0]) + 3600,
     )
-    assert r_rev.outcome == "reused"
+    _require(r_rev.outcome == "reused", f"revoked family must return 'reused', got {r_rev!r}")
