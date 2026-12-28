@@ -1,0 +1,129 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  lint-and-types:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+      - run: uv sync --locked --python 3.12
+      - run: uv run --no-sync ruff check .
+      - run: uv run --no-sync ruff format --check .
+      - run: uv run --no-sync ty check
+
+  test-matrix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+      - run: uv sync --locked --python ${{ matrix.python-version }}
+      - run: uv run --no-sync pytest --cov=altissimo --cov-report=term-missing --cov-fail-under=90
+
+  test-mcp-versions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: floor-mcp-2.4
+            mcp-spec: "mcp==2.4.*"
+          - label: latest-mcp-2.x
+            mcp-spec: "mcp>=2.4,<3"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+      - run: uv venv --python 3.12
+      - run: uv pip install ".[all]" asgiref pytest pytest-asyncio pytest-cov respx "${{ matrix.mcp-spec }}"
+      - run: uv run --no-sync pytest --cov=altissimo --cov-report=term-missing
+
+  build-and-extras-isolation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+      - run: uv build
+      - name: Verify PEP 420 wheel layout
+        run: |
+          python -c "
+          import glob, zipfile
+          whl = sorted(glob.glob('dist/*.whl'))[-1]
+          with zipfile.ZipFile(whl) as zf:
+              names = set(zf.namelist())
+          assert 'altissimo/__init__.py' not in names, 'PEP 420 violation: altissimo/__init__.py present'
+          assert 'altissimo/mcp_auth/__init__.py' in names
+          assert 'altissimo/mcp_auth/py.typed' in names
+          print('Wheel verified:', whl)
+          "
+      - name: Verify core-only install (without [google] extra)
+        run: |
+          uv venv /tmp/venv-core --python 3.12
+          uv pip install --python /tmp/venv-core/bin/python dist/*.whl
+          /tmp/venv-core/bin/python -c '
+          import sys
+          import altissimo.mcp_auth as m
+          assert "google.auth" not in sys.modules
+          p = m.OIDCIdentityProvider(issuer_url="https://idp.example.com", client_id="c1")
+          assert p.name == "oidc"
+          try:
+              m.GoogleIdentityProvider(client_id="c", client_secret="s")
+          except ImportError as exc:
+              assert "altissimo-mcp-auth[google]" in str(exc)
+          else:
+              raise AssertionError("Expected ImportError for GoogleIdentityProvider without [google]")
+          try:
+              m.FirestoreRefreshTokenStore(project_id="proj-1")
+          except ImportError as exc:
+              assert "altissimo-mcp-auth[google]" in str(exc)
+          else:
+              raise AssertionError("Expected ImportError for ADC FirestoreRefreshTokenStore without [google]")
+          # Custom token_provider still works without [google].
+          fs = m.FirestoreRefreshTokenStore(project_id="proj-1", token_provider=lambda: "tok")
+          assert fs.project_id == "proj-1"
+          print("Core-only extras isolation verified!")
+          '

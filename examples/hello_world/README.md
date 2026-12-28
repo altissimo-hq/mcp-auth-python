@@ -1,0 +1,62 @@
+# Hello World Remote MCP Demo
+
+Minimal remote Streamable HTTP MCP server backed by `altissimo-mcp-auth` for live testing across Claude, ChatGPT, Antigravity, and CLI clients.
+
+## 1. Local Loopback Testing
+
+Generate a signing key (>=32 bytes):
+
+```bash
+export MCP_SIGNING_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
+```
+
+Create a Google Cloud OAuth 2.0 Web Client with authorized redirect URI:
+
+- `http://127.0.0.1:8080/oauth/google/callback`
+
+Run locally (loopback defaults to `InMemoryRefreshTokenStore`):
+
+```bash
+export MCP_BASE_URL="http://127.0.0.1:8080"
+export MCP_GOOGLE_CLIENT_ID="<your-google-client-id>"
+export MCP_GOOGLE_CLIENT_SECRET="<your-google-client-secret>"
+export MCP_ALLOWED_EMAILS="you@example.com"
+
+uv run uvicorn examples.hello_world.app:create_app --factory --host 127.0.0.1 --port 8080
+```
+
+Startup logs print the exact callback URL (`Configured upstream OAuth callback URL: ...`).
+
+## 2. Deploy to Google Cloud Run (Live Testing with Claude, ChatGPT & Antigravity)
+
+1. **Create or select a Firestore Native database** and enable TTL on `expireAt`:
+
+   ```bash
+   gcloud firestore fields ttls update expireAt \
+     --collection-group=mcp_auth_refresh_families \
+     --enable-ttl \
+     --project="${PROJECT_ID}"
+   ```
+
+2. **Grant the Cloud Run runtime service account** `roles/datastore.user` so `FirestoreRefreshTokenStore` can store rotating refresh-token families via ADC.
+
+3. **Build and deploy from the repository root**:
+
+   ```bash
+   gcloud run deploy hello-world-mcp \
+     --source . \
+     --dockerfile examples/hello_world/Dockerfile \
+     --region us-central1 \
+     --allow-unauthenticated \
+     --set-env-vars "MCP_SERVER_NAME=Hello World MCP" \
+     --set-env-vars "MCP_ALLOWED_EMAILS=you@example.com" \
+     --set-env-vars "MCP_REFRESH_STORE=firestore" \
+     --set-env-vars "MCP_FIRESTORE_PROJECT=${PROJECT_ID}" \
+     --set-secrets "MCP_SIGNING_KEY=mcp-signing-key:latest" \
+     --set-secrets "MCP_GOOGLE_CLIENT_ID=mcp-google-client-id:latest" \
+     --set-secrets "MCP_GOOGLE_CLIENT_SECRET=mcp-google-client-secret:latest"
+   ```
+
+   *(Note: if your Cloud Run URL is created on the first deploy, set `MCP_BASE_URL` to the assigned `https://<service>-<hash>-uc.a.run.app` origin—with no trailing path—in a second `gcloud run services update`, and add `<MCP_BASE_URL>/oauth/google/callback` to your Google Cloud OAuth Web Client's Authorized Redirect URIs.)*
+
+4. **Connect your MCP clients** to `<MCP_BASE_URL>/mcp` and invoke the `hello_world` tool.

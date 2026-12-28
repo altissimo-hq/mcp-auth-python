@@ -4,14 +4,14 @@ build-backend = "hatchling.build"
 
 [project]
 name = "altissimo-mcp-auth"
-dynamic = ["version"]
-description = "Google sign-in (OAuth 2.1) for remote MCP servers"
+version = "0.1.0"
+description = "OAuth 2.1 authentication layer for remote Streamable HTTP MCP servers"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 authors = [{ name = "Lukas Karlsson", email = "karlsson@altissimo.io" }]
 requires-python = ">=3.11"
-keywords = ["mcp", "oauth", "google", "authentication"]
+keywords = ["mcp", "oauth", "oauth2", "oidc", "google", "authentication", "model-context-protocol"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
@@ -26,52 +26,88 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "google-auth[requests]>=2.29",
     "httpx>=0.27",
     "mcp>=2.4,<3",
     "pydantic>=2.8",
-    "PyJWT>=2.10",
+    "PyJWT[crypto]>=2.10",
+    "starlette>=0.40",
+]
+
+[project.optional-dependencies]
+google = [
+    "google-auth[requests]>=2.29",
+]
+all = [
+    "altissimo-mcp-auth[google]",
 ]
 
 [dependency-groups]
 dev = [
+    "altissimo-mcp-auth[all]",
+    "asgiref>=3.8",
     "pre-commit==4.7.0",
-    "pytest",
-    "pytest-asyncio",
-    "pytest-cov",
-    "respx",
+    "pytest>=8",
+    "pytest-asyncio>=0.24",
+    "pytest-cov>=5",
+    "respx>=0.22",
     "ruff==0.17.8",
     "ty==1.5.0",
 ]
 
 [project.urls]
 Homepage = "https://github.com/altissimo-hq/mcp-auth-python"
+Repository = "https://github.com/altissimo-hq/mcp-auth-python"
 Issues = "https://github.com/altissimo-hq/mcp-auth-python/issues"
 Changelog = "https://github.com/altissimo-hq/mcp-auth-python/blob/main/CHANGELOG.md"
-
-[tool.hatch.version]
-path = "src/altissimo/mcp_auth/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/altissimo"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = "--strict-markers -v"
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 
+[tool.coverage.run]
+source = ["altissimo"]
+omit = ["*/tests/*"]
+
+[tool.coverage.report]
+show_missing = true
+
 [tool.ruff]
+target-version = "py311"
 line-length = 120
+src = ["src", "tests"]
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I", "D", "RUF100", "ERA001", "TD003"]
-ignore = ["D100", "D101", "D102", "D103", "D104", "D105", "D106", "D107"]
+select = [
+    "E",
+    "W",
+    "F",
+    "I",
+    "N",
+    "UP",
+    "B",
+    "S",
+    "SIM",
+    "PT",
+    "TC",
+    "RUF",
+    "D",
+    "ERA001",
+    "TD003",
+]
+ignore = ["D100", "D101", "D102", "D103", "D104", "D105", "D106", "D107", "S105", "S106", "S107"]
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
 
-[tool.ruff.lint.per-file-ignores]
-"tests/**" = ["D"]
-
 [tool.ruff.lint.isort]
-force-single-line = true
+known-first-party = ["altissimo"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["D", "S101", "S104", "S105", "S106"]
+"examples/**/*.py" = ["D", "S101", "S104"]
+"src/altissimo/mcp_auth/testing.py" = ["S101", "S105", "S106"]

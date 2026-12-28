@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.11"
 resolution-markers = [
     "python_full_version >= '3.15' and platform_python_implementation != 'PyPy' and sys_platform == 'win32'",
@@ -15,17 +15,28 @@ resolution-markers = [
 
 [[package]]
 name = "altissimo-mcp-auth"
+version = "0.1.0"
 source = { editable = "." }
 dependencies = [
-    { name = "google-auth", extra = ["requests"] },
     { name = "httpx" },
     { name = "mcp" },
     { name = "pydantic" },
-    { name = "pyjwt" },
+    { name = "pyjwt", extra = ["crypto"] },
+    { name = "starlette" },
+]
+
+[package.optional-dependencies]
+all = [
+    { name = "google-auth", extra = ["requests"] },
+]
+google = [
+    { name = "google-auth", extra = ["requests"] },
 ]
 
 [package.dev-dependencies]
 dev = [
+    { name = "altissimo-mcp-auth", extra = ["all"] },
+    { name = "asgiref" },
     { name = "pre-commit" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
@@ -37,20 +48,25 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "google-auth", extras = ["requests"], specifier = ">=2.29" },
+    { name = "altissimo-mcp-auth", extras = ["google"], marker = "extra == 'all'" },
+    { name = "google-auth", extras = ["requests"], marker = "extra == 'google'", specifier = ">=2.29" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "mcp", specifier = ">=2.4,<3" },
     { name = "pydantic", specifier = ">=2.8" },
-    { name = "pyjwt", specifier = ">=2.10" },
+    { name = "pyjwt", extras = ["crypto"], specifier = ">=2.10" },
+    { name = "starlette", specifier = ">=0.40" },
 ]
+provides-extras = ["google", "all"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "altissimo-mcp-auth", extras = ["all"] },
+    { name = "asgiref", specifier = ">=3.8" },
     { name = "pre-commit", specifier = "==4.7.0" },
-    { name = "pytest" },
-    { name = "pytest-asyncio" },
-    { name = "pytest-cov" },
-    { name = "respx" },
+    { name = "pytest", specifier = ">=8" },
+    { name = "pytest-asyncio", specifier = ">=0.24" },
+    { name = "pytest-cov", specifier = ">=5" },
+    { name = "respx", specifier = ">=0.22" },
     { name = "ruff", specifier = "==0.17.8" },
     { name = "ty", specifier = "==1.5.0" },
 ]
@@ -75,6 +91,15 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/a1/98/7e457a3b014976887a050561955c0b76e1e7e2d6e27b78ecef2ef80518f2/anyio-4.16.0.tar.gz", hash = "sha256:59bb03251907983d1603d27c3087ddb1e93299ea2163adcdba37899a4fb12ffb", size = 310971, upload-time = "2026-11-01T11:20:07.282Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/a9/16/7757fb84c819accc7d7e9af5291b261e4abb8627ee040f99e7d35ef2457a/anyio-4.16.0-py3-none-any.whl", hash = "sha256:c66ae634e0b8228396b801741beb3294326d4b6102f7bba4041c0dfb58c29026", size = 134521, upload-time = "2026-11-01T11:20:05.59Z" },
+]
+
+[[package]]
+name = "asgiref"
+version = "3.14.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/e0/6c/cb87463087e9cc840499d7ade44a0be35970ee6af4f2ec28d4237d5174e3/asgiref-3.14.0.tar.gz", hash = "sha256:3304fce373d20fcfe5aa986f489e93981e8ef83a002c6fa2525d7a549048f928", size = 57231, upload-time = "2026-12-15T08:16:14.968Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/22/62/76b8e809b368d014dc5bca2da3ff766ffeb23b583eab3de8a34f40fcedb1/asgiref-3.14.0-py3-none-any.whl", hash = "sha256:45b323f140cf35211151344b25541a7221a54ac103353dff0eb9ef3a70817bf9", size = 28769, upload-time = "2026-12-15T08:16:13.923Z" },
 ]
 
 [[package]]

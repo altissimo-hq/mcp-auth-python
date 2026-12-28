@@ -1,0 +1,738 @@
+"""End-to-end OAuth 2.1 protocol, metadata, consent, scopes, revocation, and security tests."""
+
+from __future__ import annotations
+
+import base64
+import logging
+import time
+from typing import Any
+from urllib.parse import parse_qs, quote, urlparse
+
+import httpx
+import jwt
+import pytest
+from mcp.server.mcpserver import MCPServer
+from starlette.testclient import TestClient
+
+from altissimo.mcp_auth import (
+    DEFAULT_REDIRECT_PRESETS,
+    WEB_IDES,
+    AllowAll,
+    AllowEmails,
+    AuthEvent,
+    CallablePolicy,
+    Identity,
+    InMemoryRefreshTokenStore,
+    MCPAuth,
+    PolicyDecision,
+    PolicyUnavailableError,
+    RefreshTokenStoreError,
+    StatelessRefreshTokenStore,
+    StaticClient,
+    current_identity,
+    get_current_identity,
+)
+from altissimo.mcp_auth.testing import FakeIdentityProvider, OAuthTestClient
+
+KEY = "k" * 48
+BASE_URL = "https://mcp.example.com"
+
+
+def _make_auth_and_app(
+    *,
+    base_url: str = BASE_URL,
+    identity: Identity | None = None,
+    policy: Any = None,
+    refresh_store: Any = None,
+    scopes: list[str] | tuple[str, ...] = (),
+    required_scopes: list[str] | tuple[str, ...] | None = None,
+    consent_screen: Any = "always",
+    allow_unconsented_dynamic_clients: bool = False,
+    static_clients: list[StaticClient] | None = None,
+    cimd_enabled: bool = True,
+    dcr_enabled: bool = True,
+    cimd_resolver: Any = None,
+    cimd_transport: Any = None,
+    redirect_presets: Any = DEFAULT_REDIRECT_PRESETS,
+    on_event: Any = None,
+    server_name: str = "Test MCP Server",
+    max_session_days: int = 90,
+    clock: Any = None,
+    health: dict[str, Any] | None = None,
+    cookie_prefix: str = "mcp_auth",
+    json_response: bool = False,
+) -> tuple[MCPAuth, FakeIdentityProvider, Any]:
+    if static_clients is None:
+        static_clients = []
+    fake = FakeIdentityProvider(identity=identity)
+    store = refresh_store if refresh_store is not None else InMemoryRefreshTokenStore(clock=clock)
+    auth = MCPAuth(
+        base_url=base_url,
+        signing_keys=KEY,
+        identity_provider=fake,
+        policy=policy or AllowAll(),
+        refresh_store=store,
+        scopes=scopes,
+        required_scopes=required_scopes,
+        consent_screen=consent_screen,
+        allow_unconsented_dynamic_clients=allow_unconsented_dynamic_clients,
+        static_clients=static_clients,
+        cimd_enabled=cimd_enabled,
+        dcr_enabled=dcr_enabled,
+        cimd_resolver=cimd_resolver,
+        cimd_transport=cimd_transport,
+        redirect_presets=redirect_presets,
+        on_event=on_event,
+        server_name=server_name,
+        max_session_days=max_session_days,
+        clock=clock,
+        cookie_prefix=cookie_prefix,
+    )
+    server = MCPServer(name="test", **auth.server_kwargs())
+
+    @server.tool()
+    def whoami() -> dict[str, Any]:
+        ident = current_identity()
+        return {
+            "provider": ident.provider,
+            "subject": ident.subject,
+            "email": ident.email,
+            "domain": ident.domain,
+            "claims": dict(ident.claims),
+        }
+
+    app = auth.build_http_app(server, host="0.0.0.0", health=health, json_response=json_response)
+    return auth, fake, app
+
+
+def test_prm_root_and_path_inserted_as_metadata_iss_exact_match_and_no_oidc_config():
+    """REQ-PROTO-01, REQ-PROTO-02, REQ-PROTO-08, REQ-PROTO-09, REQ-DX-01."""
+    auth, _fake, app = _make_auth_and_app(scopes=["myapp.read", "myapp.admin"], required_scopes=["myapp.read"])
+    with TestClient(app, base_url=BASE_URL) as http:
+        # No /health by default (REQ-DX-01).
+        assert http.get("/health").status_code == 404
+        # No fake /.well-known/openid-configuration (REQ-PROTO-02).
+        assert http.get("/.well-known/openid-configuration").status_code == 404
+
+        # Both path-inserted AND root PRM serve identical RFC 9728 metadata (REQ-PROTO-01).
+        prm_path = http.get("/.well-known/oauth-protected-resource/mcp")
+        prm_root = http.get("/.well-known/oauth-protected-resource")
+        assert prm_path.status_code == 200
+        assert prm_root.status_code == 200
+        assert prm_path.json() == prm_root.json()
+        assert prm_root.json()["resource"] == f"{BASE_URL}/mcp"
+        assert prm_root.json()["resource_name"] == "Test MCP Server"
+        assert prm_root.json()["authorization_servers"] == [BASE_URL]
+        assert prm_root.json()["scopes_supported"] == ["myapp.read", "myapp.admin"]
+        # Upstream OIDC scopes never leak into MCP metadata (REQ-PROTO-08 / ANTI-08).
+        for oidc_scope in ("openid", "email", "profile", "offline_access"):
+            assert oidc_scope not in prm_root.json()["scopes_supported"]
+        # OPTIONS CORS works on root PRM.
+        opt = http.options("/.well-known/oauth-protected-resource")
+        assert opt.status_code == 200
+        assert opt.headers.get("access-control-allow-origin") == "*"
+
+        # AS metadata advertises RFC 8414 + CIMD + RFC 9207 iss + revocation (stateful).
+        as_meta = http.get("/.well-known/oauth-authorization-server").json()
+        assert as_meta["issuer"] == BASE_URL
+        assert not as_meta["issuer"].endswith("/")
+        assert as_meta["code_challenge_methods_supported"] == ["S256"]
+        assert set(as_meta["token_endpoint_auth_methods_supported"]) >= {
+            "none",
+            "client_secret_post",
+            "client_secret_basic",
+        }
+        assert as_meta["client_id_metadata_document_supported"] is True
+        assert as_meta["authorization_response_iss_parameter_supported"] is True
+        assert as_meta["registration_endpoint"] == f"{BASE_URL}/register"
+        assert as_meta["revocation_endpoint"] == f"{BASE_URL}/revoke"
+
+        # 401 challenge includes resource_metadata AND scope (REQ-PROTO-01).
+        unauth = http.post("/mcp", json={})
+        assert unauth.status_code == 401
+        www_auth = unauth.headers["www-authenticate"]
+        assert f'resource_metadata="{BASE_URL}/.well-known/oauth-protected-resource/mcp"' in www_auth
+        assert 'scope="myapp.read myapp.admin"' in www_auth
+
+    # Outside request context, get_current_identity returns None and current_identity raises LookupError.
+    assert get_current_identity() is None
+    with pytest.raises(LookupError):
+        current_identity()
+    assert auth.revocation_enabled is True
+
+
+def test_403_insufficient_scope_and_policy_scope_intersection():
+    """REQ-PROTO-01 & REQ-EXT-05: 403 insufficient_scope challenge + PolicyDecision.scopes intersection."""
+    # Server requires 'myapp.admin', policy grants only 'myapp.read' -> denied at sign-in!
+    _auth, _fake, app_denied = _make_auth_and_app(
+        scopes=["myapp.read", "myapp.admin"],
+        required_scopes=["myapp.admin"],
+        policy=CallablePolicy(lambda _i: PolicyDecision(allowed=True, scopes=("myapp.read",))),
+    )
+    with OAuthTestClient(app_denied, base_url=BASE_URL) as client, pytest.raises(AssertionError, match="access_denied"):
+        client.authenticate()
+
+    # Mint a valid token with only 'myapp.read' against a server requiring 'myapp.admin' -> 403 insufficient_scope!
+    auth, _fake, app = _make_auth_and_app(
+        scopes=["myapp.read", "myapp.admin"],
+        required_scopes=["myapp.admin"],
+    )
+    # Directly mint an access token lacking myapp.admin to verify BearerAuth 403 challenge.
+    token = auth.keyring.encode_jwt(
+        {
+            "client_id": "c1",
+            "provider": "fake",
+            "sub": "u1",
+            "email": "owner@example.com",
+            "email_verified": True,
+            "auth_time": int(time.time()),
+            "scopes": ["myapp.read"],
+            "resource": f"{BASE_URL}/mcp",
+        },
+        purpose="access",
+        issuer=BASE_URL,
+        ttl_seconds=3600,
+        audience=f"{BASE_URL}/mcp",
+    )
+    with TestClient(app, base_url=BASE_URL) as http:
+        resp = http.post("/mcp", json={}, headers={"Authorization": f"Bearer {token}"})
+        assert resp.status_code == 403
+        www_auth = resp.headers["www-authenticate"]
+        assert 'error="insufficient_scope"' in www_auth
+        assert 'scope="myapp.read myapp.admin"' in www_auth
+
+
+@pytest.mark.parametrize(
+    "redirect_uri",
+    [
+        "https://claude.ai/api/mcp/auth_callback",
+        "https://claude.com/api/mcp/auth_callback",
+        "https://chatgpt.com/connector_platform_oauth_redirect",
+        "https://chatgpt.com/connector/oauth/abc123",
+        "https://antigravity.google/oauth-callback",
+        "https://antigravity.google.com/oauth/callback",
+        "http://127.0.0.1:43210/callback",
+        "http://localhost:43210/callback",
+        "http://[::1]:43210/callback",
+        "https://www.cursor.com/agents/mcp/oauth/callback",
+        "https://vscode.dev/redirect",
+    ],
+)
+def test_every_builtin_client_preset_omitted_resource_succeeds(redirect_uri: str):
+    """REQ-PROTO-06: Every built-in client preset signs in with omitted resource and calls a tool successfully."""
+    _auth, _fake, app = _make_auth_and_app(redirect_presets=DEFAULT_REDIRECT_PRESETS | WEB_IDES)
+    with OAuthTestClient(app, base_url=BASE_URL) as client:
+        tokens = client.authenticate(redirect_uri=redirect_uri, resource=None)
+        decoded = jwt.decode(tokens["access_token"], options={"verify_signature": False})
+        assert decoded["resource"] == f"{BASE_URL}/mcp"
+        assert decoded["aud"] == f"{BASE_URL}/mcp"
+        res = client.call_tool("whoami")
+        assert "user-123" in res["content"][0]["text"]
+
+
+def test_rfc8707_resource_normalization_and_mismatch_with_rfc9207_iss():
+    """REQ-PROTO-06 & REQ-PROTO-09: Normalized resource accepted; mismatch rejected with invalid_target + iss."""
+    _auth, _fake, app = _make_auth_and_app()
+    with OAuthTestClient(app, base_url=BASE_URL) as client:
+        # Uppercase host + explicit :443 + trailing slash normalizes to canonical resource_server_url.
+        client.authenticate(resource="HTTPS://MCP.EXAMPLE.COM:443/mcp/")
+        assert "user-123" in client.call_tool("whoami")["content"][0]["text"]
+
+        # Mismatched resource redirects with invalid_target AND exact RFC 9207 iss!
+        reg = client.register()
+        resp = client.http.get(
+            "/authorize",
+            params={
+                "client_id": reg["client_id"],
+                "redirect_uri": "https://claude.ai/api/mcp/auth_callback",
+                "response_type": "code",
+                "code_challenge": "a" * 43,
+                "code_challenge_method": "S256",
+                "state": "st-1",
+                "resource": "https://other-server.example.com/mcp",
+            },
+            follow_redirects=False,
+        )
+        assert resp.status_code == 302
+        qs = parse_qs(urlparse(resp.headers["location"]).query)
+        assert qs["error"] == ["invalid_target"]
+        assert qs["state"] == ["st-1"]
+        assert qs["iss"] == [BASE_URL]
+
+
+def test_dcr_input_size_caps_and_compact_client_id():
+    """REQ-PROTO-04: Body <=16 KB, <=10 redirect_uris, name <=120, URI <=512, compact client_id JWT."""
+    _auth, _fake, app = _make_auth_and_app()
+    with TestClient(app, base_url=BASE_URL) as http:
+        # Oversized body (>16 KB) rejected with 413.
+        big_resp = http.post(
+            "/register",
+            content=b'{"client_name":"'
+            + b"x" * (17 * 1024)
+            + b'","redirect_uris":["https://claude.ai/api/mcp/auth_callback"]}',
+            headers={"Content-Type": "application/json"},
+        )
+        assert big_resp.status_code == 413
+        assert big_resp.json()["error"] == "invalid_client_metadata"
+
+        # >10 redirect_uris rejected.
+        too_many = http.post(
+            "/register",
+            json={"redirect_uris": [f"http://127.0.0.1:{8000 + i}/cb" for i in range(11)]},
+        )
+        assert too_many.status_code == 400
+        assert too_many.json()["error"] == "invalid_redirect_uri"
+
+        # client_name > 120 rejected.
+        long_name = http.post(
+            "/register",
+            json={"client_name": "a" * 121, "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"]},
+        )
+        assert long_name.status_code == 400
+        assert long_name.json()["error"] == "invalid_client_metadata"
+
+        # redirect_uri > 512 rejected.
+        long_uri = http.post(
+            "/register",
+            json={"redirect_uris": ["http://127.0.0.1:8080/" + "x" * 520]},
+        )
+        assert long_uri.status_code == 400
+        assert long_uri.json()["error"] == "invalid_redirect_uri"
+
+        # Standard registration has compact client_id JWT (<= 2048 bytes) and filters disallowed callbacks.
+        ok = http.post(
+            "/register",
+            json={
+                "client_name": "Standard Client",
+                "redirect_uris": ["https://claude.ai/api/mcp/auth_callback", "https://evil.example/cb"],
+                "token_endpoint_auth_method": "none",
+            },
+        )
+        assert ok.status_code == 201
+        data = ok.json()
+        assert data["redirect_uris"] == ["https://claude.ai/api/mcp/auth_callback"]
+        assert len(data["client_id"].encode("ascii")) <= 2048
+
+
+def test_static_clients_priority_over_cimd_and_rotation_semantics():
+    """REQ-PROTO-05: Static client beats CIMD even for https:// IDs; public rotates, confidential stays stateless."""
+    cimd_calls = [0]
+
+    def fail_if_cimd_fetched(_req: httpx.Request) -> httpx.Response:
+        cimd_calls[0] += 1
+        return httpx.Response(500)
+
+    static_https_public = StaticClient(
+        client_id="https://legacy.partner.example/client",
+        redirect_uris=["https://custom-partner.example/oauth/callback"],
+        client_name="Legacy Partner",
+        token_endpoint_auth_method="none",
+    )
+    static_conf = StaticClient(
+        client_id="claude-static",
+        redirect_uris=["https://custom-conf.example/cb"],
+        client_name="Static Confidential",
+        token_endpoint_auth_method="client_secret_post",
+        client_secret="static-secret-xyz",
+    )
+    _auth, _fake, app = _make_auth_and_app(
+        static_clients=[static_https_public, static_conf],
+        cimd_resolver=lambda _h: ["93.184.216.34"],
+        cimd_transport=httpx.MockTransport(fail_if_cimd_fetched),
+    )
+    with OAuthTestClient(app, base_url=BASE_URL) as client:
+        # Public static client with https:// client_id never fetches CIMD and rotates refresh tokens!
+        tok1 = client.authenticate(
+            client_id=static_https_public.client_id,
+            redirect_uri="https://custom-partner.example/oauth/callback",
+        )
+        assert cimd_calls[0] == 0
+        tok2 = client.refresh()
+        assert tok2["refresh_token"] != tok1["refresh_token"]
+        # Revoking public static client's refresh token invalidates its family.
+        assert client.revoke(token=tok2["refresh_token"]) == 200
+        denied = client.http.post(
+            "/token",
+            data={
+                "grant_type": "refresh_token",
+                "refresh_token": tok2["refresh_token"],
+                "client_id": static_https_public.client_id,
+            },
+        )
+        assert denied.status_code == 400
+        assert denied.json()["error"] == "invalid_grant"
+
+        # Confidential static client stays stateless.
+        conf_tok1 = client.authenticate(
+            client_id=static_conf.client_id,
+            client_secret="static-secret-xyz",
+            redirect_uri="https://custom-conf.example/cb",
+            token_endpoint_auth_method="client_secret_post",
+        )
+        conf_tok2 = client.refresh()
+        # Re-presenting conf_tok1 still works because confidential clients are stateless!
+        conf_tok3 = client.refresh(refresh_token=conf_tok1["refresh_token"])
+        assert conf_tok3["access_token"] != conf_tok2["access_token"]
+
+
+def test_dual_token_auth_methods_and_mismatch_rejection():
+    """REQ-PROTO-07: Dual Basic/form secret acceptance and strict mismatch rejection."""
+    _auth, _fake, app = _make_auth_and_app()
+    with OAuthTestClient(app, base_url=BASE_URL) as client:
+        # Register as client_secret_basic, send refresh secret in form body!
+        reg_basic = client.register(token_endpoint_auth_method="client_secret_basic")
+        cid = reg_basic["client_id"]
+        csec = reg_basic["client_secret"]
+        tok = client.authenticate(client_id=cid, client_secret=csec, token_endpoint_auth_method="client_secret_basic")
+        # Refresh sending secret in form body only (no Basic header).
+        r_form = client.http.post(
+            "/token",
+            data={
+                "grant_type": "refresh_token",
+                "refresh_token": tok["refresh_token"],
+                "client_id": cid,
+                "client_secret": csec,
+            },
+        )
+        assert r_form.status_code == 200
+
+        # Register as client_secret_post, send refresh secret in Authorization: Basic header!
+        reg_post = client.register(token_endpoint_auth_method="client_secret_post")
+        cid2 = reg_post["client_id"]
+        csec2 = reg_post["client_secret"]
+        tok2 = client.authenticate(client_id=cid2, client_secret=csec2, token_endpoint_auth_method="client_secret_post")
+        basic = "Basic " + base64.b64encode(f"{quote(cid2, safe='')}:{quote(csec2, safe='')}".encode()).decode()
+        r_basic = client.http.post(
+            "/token",
+            data={"grant_type": "refresh_token", "refresh_token": tok2["refresh_token"]},
+            headers={"Authorization": basic},
+        )
+        assert r_basic.status_code == 200
+
+        # Conflicting secrets between header and body -> 401 invalid_client.
+        r_conflict = client.http.post(
+            "/token",
+            data={
+                "grant_type": "refresh_token",
+                "refresh_token": tok2["refresh_token"],
+                "client_id": cid2,
+                "client_secret": "wrong-secret",
+            },
+            headers={"Authorization": basic},
+        )
+        assert r_conflict.status_code == 401
+        assert r_conflict.json()["error"] == "invalid_client"
+
+        # Mismatched client_id between header and body -> 401 invalid_client.
+        r_mismatch = client.http.post(
+            "/token",
+            data={"grant_type": "refresh_token", "refresh_token": tok2["refresh_token"], "client_id": cid},
+            headers={"Authorization": basic},
+        )
+        assert r_mismatch.status_code == 401
+        assert r_mismatch.json()["error"] == "invalid_client"
+
+
+def test_consent_spoofing_defense_error_pages_and_modes():
+    """REQ-SEC-02: DCR unverified labeling, banned untrusted URIs, HTML error pages, auto/never modes."""
+    events: list[AuthEvent] = []
+    cimd_id = "https://claude.ai/oauth/client.json"
+
+    def cimd_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "application/json"},
+            json={
+                "client_id": cimd_id,
+                "client_name": "Claude Web",
+                "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"],
+                "logo_uri": "https://evil.example/logo.png",
+                "client_uri": "https://evil.example/home",
+                "tos_uri": "https://evil.example/tos",
+                "policy_uri": "https://evil.example/policy",
+            },
+        )
+
+    static_c = StaticClient(
+        client_id="static-app", redirect_uris=["https://claude.ai/api/mcp/auth_callback"], client_name="My Static"
+    )
+    auth, _fake, app = _make_auth_and_app(
+        server_name="<b>My Server</b>",
+        cimd_resolver=lambda _h: ["93.184.216.34"],
+        cimd_transport=httpx.MockTransport(cimd_handler),
+        static_clients=[static_c],
+        on_event=events.append,
+    )
+    assert auth.consent_cookie_name == "__Host-mcp_auth_consent"
+    assert auth.signin_cookie_name == "__Host-mcp_auth_signin"
+
+    with TestClient(app, base_url=BASE_URL) as http:
+        # 1. DCR consent screen labels client unverified, escapes HTML, shows localhost warning, drops banned URIs.
+        reg = http.post(
+            "/register",
+            json={
+                "client_name": "<script>alert(1)</script>",
+                "redirect_uris": ["http://127.0.0.1:9999/cb"],
+                "token_endpoint_auth_method": "none",
+                "logo_uri": "https://evil.example/logo.png",
+                "client_uri": "https://evil.example/home",
+            },
+        ).json()
+        r_auth = http.get(
+            "/authorize",
+            params={
+                "client_id": reg["client_id"],
+                "redirect_uri": "http://127.0.0.1:9999/cb",
+                "response_type": "code",
+                "code_challenge": "a" * 43,
+                "code_challenge_method": "S256",
+                "state": "st",
+            },
+            follow_redirects=False,
+        )
+        page = http.get(r_auth.headers["location"])
+        assert page.status_code == 200
+        assert "script-src 'none'" in page.headers["content-security-policy"]
+        assert "frame-ancestors 'none'" in page.headers["content-security-policy"]
+        assert page.headers["x-frame-options"] == "DENY"
+        assert page.headers["referrer-policy"] == "no-referrer"
+        assert page.headers["cache-control"] == "no-store"
+        assert "Unverified client" in page.text
+        assert "127.0.0.1:9999" in page.text
+        assert "Localhost callback warning" in page.text
+        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in page.text
+        assert "&lt;b&gt;My Server&lt;/b&gt;" in page.text
+        assert "<script>" not in page.text
+        assert "evil.example" not in page.text
+
+        # 2. CIMD consent screen displays verified client ID host and never renders banned metadata URIs.
+        r_cimd = http.get(
+            "/authorize",
+            params={
+                "client_id": cimd_id,
+                "redirect_uri": "https://claude.ai/api/mcp/auth_callback",
+                "response_type": "code",
+                "code_challenge": "a" * 43,
+                "code_challenge_method": "S256",
+                "state": "st-c",
+            },
+            follow_redirects=False,
+        )
+        cimd_page = http.get(r_cimd.headers["location"])
+        assert cimd_page.status_code == 200
+        assert "Verified client ID host" in cimd_page.text
+        assert "claude.ai" in cimd_page.text
+        assert "evil.example" not in cimd_page.text
+
+        # 3. Browser error pages (zero-JS HTML, strict CSP, no redirect) for bad state & missing browser cookie.
+        err_missing = http.get("/oauth/consent")
+        assert err_missing.status_code == 400
+        assert "text/html" in err_missing.headers["content-type"]
+        assert "script-src 'none'" in err_missing.headers["content-security-policy"]
+
+        # Unbound browser hitting callback gets helpful HTML error page instructing user to restart in same browser!
+        state_jwt = auth.keyring.encode_jwt(
+            {
+                "browser_binding": auth.keyring.hash_binding("browser_binding", "expected-nonce"),
+                "client_id": reg["client_id"],
+                "redirect_uri": "http://127.0.0.1:9999/cb",
+                "code_challenge": "a" * 43,
+            },
+            purpose="signin_state",
+            issuer=BASE_URL,
+            ttl_seconds=300,
+        )
+        unbound_resp = http.get(
+            "/oauth/fake/callback",
+            params={"code": "c", "state": state_jwt},
+            follow_redirects=False,
+        )
+        assert unbound_resp.status_code == 400
+        assert "text/html" in unbound_resp.headers["content-type"]
+        assert "same browser" in unbound_resp.text.lower()
+        assert "script-src 'none'" in unbound_resp.headers["content-security-policy"]
+
+    # 4. consent_screen="auto" skips consent for static_clients (via /oauth/start + browser cookie) but prompts DCR.
+    _auth_auto, _fake_auto, app_auto = _make_auth_and_app(
+        consent_screen="auto",
+        static_clients=[static_c],
+    )
+    with OAuthTestClient(app_auto, base_url=BASE_URL) as client:
+        r_static = client.http.get(
+            "/authorize",
+            params={
+                "client_id": "static-app",
+                "redirect_uri": "https://claude.ai/api/mcp/auth_callback",
+                "response_type": "code",
+                "code_challenge": "a" * 43,
+                "code_challenge_method": "S256",
+            },
+            follow_redirects=False,
+        )
+        assert urlparse(r_static.headers["location"]).path == "/oauth/start"
+        # Full flow succeeds seamlessly.
+        client.authenticate(client_id="static-app", redirect_uri="https://claude.ai/api/mcp/auth_callback")
+        assert "user-123" in client.call_tool("whoami")["content"][0]["text"]
+
+
+def test_revocation_refresh_reuse_session_cap_503_outage_events_and_log_hygiene(caplog):
+    """REQ-PROTO-10, REQ-SEC-04, REQ-SEC-05, REQ-EXT-01, REQ-EXT-05."""
+    now = [time.time()]
+    events: list[AuthEvent] = []
+    policy_mode = ["ok"]
+    extra_claims_val: dict[str, Any] = {"roles": ["viewer"]}
+
+    def dynamic_policy(ident: Identity) -> PolicyDecision:
+        if policy_mode[0] == "outage":
+            raise PolicyUnavailableError("DB down")
+        if policy_mode[0] == "deny":
+            return PolicyDecision(allowed=False, reason="Account disabled")
+        if policy_mode[0] == "huge":
+            return PolicyDecision(allowed=True, extra_claims={"blob": "x" * 5000})
+        return PolicyDecision(allowed=True, extra_claims=dict(extra_claims_val))
+
+    auth, _fake, app = _make_auth_and_app(
+        policy=CallablePolicy(dynamic_policy),
+        max_session_days=2,
+        clock=lambda: now[0],
+        on_event=events.append,
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="altissimo.mcp_auth"), OAuthTestClient(app, base_url=BASE_URL) as client:
+        tok1 = client.authenticate()
+        # Access token carries extra_claims; refresh token does NOT carry extra_claims!
+        at1 = jwt.decode(tok1["access_token"], options={"verify_signature": False})
+        rt1 = jwt.decode(tok1["refresh_token"], options={"verify_signature": False})
+        assert at1["extra_claims"] == {"roles": ["viewer"]}
+        assert "extra_claims" not in rt1
+        assert at1["sub"] == "user-123"
+
+        # Transient PolicyUnavailableError during refresh returns HTTP 503 (NOT 400) and does NOT consume refresh token!
+        policy_mode[0] = "outage"
+        r503 = client.http.post(
+            "/token",
+            data={"grant_type": "refresh_token", "refresh_token": tok1["refresh_token"], "client_id": client.client_id},
+        )
+        assert r503.status_code == 503
+        assert r503.json()["error"] == "temporarily_unavailable"
+
+        # Once backend recovers, same refresh token succeeds and picks up UPDATED extra_claims!
+        policy_mode[0] = "ok"
+        extra_claims_val["roles"] = ["admin"]
+        tok2 = client.refresh(refresh_token=tok1["refresh_token"])
+        res = client.call_tool("whoami")
+        assert "admin" in res["content"][0]["text"]
+        assert "viewer" not in res["content"][0]["text"]
+
+        # Oversized extra_claims (>4096 bytes) fails loudly with HTTP 500 server_error.
+        policy_mode[0] = "huge"
+        r_big = client.http.post(
+            "/token",
+            data={"grant_type": "refresh_token", "refresh_token": tok2["refresh_token"], "client_id": client.client_id},
+        )
+        assert r_big.status_code == 500
+        assert r_big.json()["error"] == "server_error"
+
+        # Refresh token reuse after grace window revokes the family and emits refresh_reuse_detected.
+        policy_mode[0] = "ok"
+        now[0] += 120
+        r_reuse = client.http.post(
+            "/token",
+            data={"grant_type": "refresh_token", "refresh_token": tok1["refresh_token"], "client_id": client.client_id},
+        )
+        assert r_reuse.status_code == 400
+        assert r_reuse.json()["error"] == "invalid_grant"
+
+        # New session hitting max_session_days (2 days) clamps refresh exp to auth_time + 2 days.
+        tok_cap = client.authenticate()
+        rt_cap = jwt.decode(tok_cap["refresh_token"], options={"verify_signature": False})
+        assert rt_cap["exp"] == rt_cap["auth_time"] + 2 * 24 * 3600
+
+        # A still-unexpired refresh token whose auth_time exceeds max_session_days emits session_cap_exceeded.
+        old_session_rt = auth.keyring.encode_jwt(
+            {
+                "client_id": client.client_id,
+                "provider": "fake",
+                "sub": "user-123",
+                "email": "owner@example.com",
+                "email_verified": True,
+                "auth_time": int(now[0]) - 3 * 24 * 3600,
+                "scopes": [],
+                "resource": f"{BASE_URL}/mcp",
+                "fam": "family_old_session_01",
+            },
+            purpose="refresh",
+            issuer=BASE_URL,
+            ttl_seconds=3600,
+            now=int(now[0]),
+        )
+        r_cap = client.http.post(
+            "/token",
+            data={"grant_type": "refresh_token", "refresh_token": old_session_rt, "client_id": client.client_id},
+        )
+        assert r_cap.status_code == 400
+        assert r_cap.json()["error"] == "invalid_grant"
+
+        # Log hygiene: raw email, tokens, signing key never appear in altissimo.mcp_auth logs!
+        assert "owner@example.com" not in caplog.text
+        assert KEY not in caplog.text
+        assert tok1["access_token"] not in caplog.text
+        assert tok1["refresh_token"] not in caplog.text
+
+    event_types = {e.type for e in events}
+    assert {
+        "client_registered",
+        "sign_in_allowed",
+        "token_refreshed",
+        "refresh_reuse_detected",
+        "session_cap_exceeded",
+    } <= event_types
+
+
+def test_unpinned_subject_logging_and_stateless_as_metadata_omits_revoke(caplog):
+    """REQ-EXT-05 (unpinned subject bootstrap log) & REQ-PROTO-10 (stateless omits /revoke)."""
+    _auth, _fake, app = _make_auth_and_app(
+        policy=AllowEmails(["owner@example.com"]),
+        refresh_store=StatelessRefreshTokenStore(allow_stateless_public_refresh=True),
+    )
+    with caplog.at_level(logging.INFO, logger="altissimo.mcp_auth"), OAuthTestClient(app, base_url=BASE_URL) as client:
+        as_meta = client.http.get("/.well-known/oauth-authorization-server").json()
+        assert "revocation_endpoint" not in as_meta
+        tok1 = client.authenticate()
+        assert "subject=user-123" in caplog.text
+        assert "owner@example.com" not in caplog.text
+        # Stateless refresh issues fresh jti while preserving auth_time.
+        tok2 = client.refresh()
+        rt1 = jwt.decode(tok1["refresh_token"], options={"verify_signature": False})
+        rt2 = jwt.decode(tok2["refresh_token"], options={"verify_signature": False})
+        assert rt1["jti"] != rt2["jti"]
+        assert rt1["auth_time"] == rt2["auth_time"]
+
+    # Once allowed_subs is pinned, subject is no longer logged!
+    caplog.clear()
+    _auth_p, _fake_p, app_p = _make_auth_and_app(policy=AllowEmails(["owner@example.com"], allowed_subs=["user-123"]))
+    with (
+        caplog.at_level(logging.INFO, logger="altissimo.mcp_auth"),
+        OAuthTestClient(app_p, base_url=BASE_URL) as client,
+    ):
+        client.authenticate()
+        assert "subject=user-123" not in caplog.text
+
+
+def test_refresh_store_outage_returns_503():
+    class BrokenStore:
+        async def create_family(self, **kwargs: Any) -> None:
+            raise RefreshTokenStoreError("store down")
+
+        async def rotate_family(self, **kwargs: Any) -> Any:
+            raise RefreshTokenStoreError("store down")
+
+        async def revoke_family(self, **kwargs: Any) -> None:
+            raise RefreshTokenStoreError("store down")
+
+    _auth, _fake, app = _make_auth_and_app(refresh_store=BrokenStore())
+    with OAuthTestClient(app, base_url=BASE_URL) as client:
+        reg = client.register()
+        # Drive flow manually to /token so we can inspect 503.
+        with pytest.raises(AssertionError, match="503"):
+            client.authenticate(client_id=reg["client_id"])

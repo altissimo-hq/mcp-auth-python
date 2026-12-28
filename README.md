@@ -1,78 +1,133 @@
 # altissimo-mcp-auth
 
-Google sign-in for remote [MCP](https://modelcontextprotocol.io) servers written in Python.
+OAuth 2.1 authentication layer (MCP `2025-11-25`) for remote Streamable HTTP [MCP](https://modelcontextprotocol.io) servers in Python.
 
-It adds an OAuth 2.1 authorization server to your MCP server. People sign in with Google, and only
-the accounts you list get in. The code was extracted from [advocu](https://github.com/lukwam/advocu).
+Drop it in front of any `mcp.server.mcpserver.MCPServer` to get out-of-the-box authentication across **Claude** (`claude.ai`, Claude Desktop, Claude Mobile, Claude Code), **ChatGPT** (web, Desktop, Mobile, Codex CLI), and **Google** (Antigravity App/IDE/CLI, plus explicit per-user callbacks for Gemini web/iOS)—with **Google**, **generic OIDC** (Okta, Auth0, Entra ID, Cognito, Keycloak), or your own custom `IdentityProvider`.
 
-## What it handles
+> **Known client gap:** **Antigravity Web (`antigravity.google.com` / Remote Agents)** does not currently expose a UI to add custom remote MCP servers in web sessions (only Marketplace plugins). See [Known Client Gaps](docs/client-compatibility.md#known-client-gaps) for details.
 
-- Client registration by Client ID Metadata Documents (CIMD) and Dynamic Client Registration (DCR)
-- The callbacks used by Claude, ChatGPT, Antigravity, and clients that listen on localhost
-- A consent page for each client, before Google sign-in
-- PKCE, short-lived access tokens, and rotating refresh tokens with reuse detection
-- Refresh token storage in memory or Firestore
+## Installation
 
-## Install
+During `0.x`, pin to the minor series:
 
 ```bash
-pip install altissimo-mcp-auth
+# Core install (OIDC + custom providers; no google-auth dependency)
+pip install "altissimo-mcp-auth>=0.1,<0.2"
+
+# With GoogleIdentityProvider and Cloud Firestore ADC support
+pip install "altissimo-mcp-auth[google]>=0.1,<0.2"
 ```
 
-## Use
+Requires Python 3.11+ and `mcp>=2.4,<3`.
+
+## 5-Minute Quickstart
 
 ```python
 from mcp.server.mcpserver import MCPServer
 
-from altissimo.mcp_auth import AppInfo, GoogleAuthConfig, GoogleOAuthProvider, create_http_app
+from altissimo.mcp_auth import AllowEmails, GoogleIdentityProvider, MCPAuth, current_identity
 
-APP = AppInfo(app_id="notes", display_name="Notes")
+auth = MCPAuth(
+    base_url="http://127.0.0.1:8000",
+    signing_keys="replace-with-at-least-32-random-bytes-secret",
+    identity_provider=GoogleIdentityProvider(
+        client_id="YOUR_GOOGLE_CLIENT_ID",
+        client_secret="YOUR_GOOGLE_CLIENT_SECRET",
+    ),
+    policy=AllowEmails(["you@example.com"]),
+    server_name="Hello World MCP",
+)
+
+server = MCPServer(name="hello-world", **auth.server_kwargs())
 
 
-def create_server(auth, provider):
-    server = MCPServer(name="notes", auth=auth, auth_server_provider=provider)
-
-    @server.tool()
-    def hello() -> str:
-        return "Hello"
-
-    return server
+@server.tool()
+def hello_world() -> str:
+    ident = current_identity()
+    return f"Hello, {ident.email} ({ident.subject})!"
 
 
-def create_app():
-    provider = GoogleOAuthProvider(GoogleAuthConfig.from_env(APP))
-    return create_http_app(create_server, provider, host="0.0.0.0")
+app = auth.build_http_app(server, host="127.0.0.1")
 ```
 
-Run it with any ASGI server, such as `uvicorn --factory main:create_app`. Clients connect to
-`<base URL>/mcp`. `GET /health` needs no sign-in.
+Run with `uvicorn main:app --host 127.0.0.1 --port 8000` and configure `<base_url>/oauth/google/callback` (`auth.upstream_redirect_uri`) in your Google Cloud OAuth 2.0 Web Client.
 
-In Google Cloud, create an OAuth web client with the redirect URI
-`<base URL>/oauth/google/callback`.
+For production deployments driven by environment variables, use `MCPAuth.from_env()`:
 
-## Settings
+```python
+auth = MCPAuth.from_env(prefix="MCP_")
+```
 
-`GoogleAuthConfig.from_env` reads these variables. Each starts with the app's prefix, which is
-`NOTES_MCP_` in the example above.
+## Key Features
 
-| Variable | Required | Meaning |
-| --- | --- | --- |
-| `BASE_URL` | Yes | Public URL of the server, without a path |
-| `GOOGLE_CLIENT_ID` | Yes | Google OAuth client ID |
-| `GOOGLE_CLIENT_SECRET` | Yes | Google OAuth client secret |
-| `SIGNING_KEY` | Yes | At least 32 bytes, such as from `openssl rand -hex 32` |
-| `ALLOWED_EMAILS` | Yes | Comma-separated Google accounts that may sign in |
-| `ALLOWED_SUBS` | No | Comma-separated Google account IDs, checked as well as the email |
-| `ALLOWED_REDIRECT_URIS` | No | Extra callback URLs, matched exactly |
+- **MCP `2025-11-25` & OAuth 2.1**: RFC 9728 Protected Resource Metadata (path-inserted + root fallback, 401 `scope` & 403 `insufficient_scope`), RFC 8414 AS Metadata, RFC 8707 Resource Indicators (with URL normalization and omitted-`resource` binding), RFC 9207 `iss` parameter, RFC 7009 `/revoke` (when stateful), dual Basic/form `/token` compatibility, and PKCE `S256`.
+- **Client Registration**: CIMD (SSRF-hardened with DNS-pinning, `RecursionError` JSON guard, `grant_types`/`response_types` filtering, literal loopback host matching), DCR (RFC 7591 with input & JWT size caps), and `static_clients` resolved first.
+- **Pluggable Providers, Policies & Stores**:
+  - `GoogleIdentityProvider` (`[google]` extra, `from_client_secret_json`, `enforce_hd_for_domains`)
+  - `OIDCIdentityProvider` (full OIDC Core 1.0 §3.1.3.7 validation, asymmetric-only JWKS with rate-limited rotation)
+  - `AccessPolicy` (`AllowAll`, `AllowEmails` with `allowed_subs` pinning, `AllowDomains`, `CallablePolicy` with pluggable `sync_runner`, `&` / `|` combinators, 503 on transient outage)
+  - `RefreshTokenStore` (`InMemoryRefreshTokenStore`, standalone REST `FirestoreRefreshTokenStore`, guarded `StatelessRefreshTokenStore`)
+- **Security Hardening**: HKDF-SHA256 subkey separation, zero-downtime `signing_keys` rotation (`kid`-bound `client_secret`), zero-JS consent page with DCR unverified labeling and `__Host-mcp_auth_*` browser-binding cookies, absolute `max_session_days` cap, PII-free `altissimo.mcp_auth` logging (`email_log_id`), and structured `on_event(AuthEvent)` audit hooks.
+- **Testing Kit**: `altissimo.mcp_auth.testing` provides `FakeIdentityProvider`, `OAuthTestClient`, `assert_identity_provider_contract`, and `assert_refresh_store_contract` for monkeypatch-free tests.
+
+## Verified Clients
+
+Live end-to-end verified (`2026-12-27`) over HTTPS on Cloud Run with Firestore-backed refresh-token rotation:
+
+| Client Family | Verified Surfaces | OAuth Registration | Status |
+| :--- | :--- | :--- | :--- |
+| **Claude** | `claude.ai` Web, Claude Desktop (macOS), Claude Mobile (iOS), Claude Code CLI (macOS) | CIMD (`CLAUDE` preset) — desktop, iOS, and CLI inherit the web connector; live refresh rotation verified | **PASS** |
+| **ChatGPT / Codex** | `chatgpt.com` Web, ChatGPT Desktop (macOS), ChatGPT Mobile (iOS), Codex CLI (macOS) | CIMD (`CHATGPT` preset) — iOS inherits web; Codex CLI shares ChatGPT Desktop plugin | **PASS** |
+| **Antigravity** | Antigravity App (macOS & SSH), Antigravity CLI (`agy`, macOS & Linux) | CIMD (`ANTIGRAVITY` preset) | **PASS** |
+| **Gemini** | `gemini.google.com` Web, Gemini Mobile (iOS) | DCR (explicit per-user relay callback opt-in; iOS inherits web) | **PASS** |
+| **Antigravity Web** | `antigravity.google.com` (Remote Agents) | Custom remote MCP servers not yet exposed in client UI (`https://antigravity.google.com/oauth/callback` pre-included in `ANTIGRAVITY` preset) | **Blocked (client gap)** |
+
+See [docs/client-compatibility.md](docs/client-compatibility.md) for the full callback URI, `resource` parameter, and provenance matrix.
+
+## Environment Variables (`MCPAuth.from_env`)
+
+All names below are prefixed with `prefix` (default `"MCP_"`):
+
+| Variable | Required | Default / Semantics |
+| :--- | :--- | :--- |
+| `BASE_URL` | Yes | Public `https://` origin with no path (or loopback `http://`) |
+| `SIGNING_KEY` / `SIGNING_KEYS` | Exactly one | Single key or comma-separated rotation list (each >=32 UTF-8 bytes); mutually exclusive |
+| `IDENTITY_PROVIDER` | No | `google` (default) \| `oidc` |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | When `google` | Google OAuth Web Client credentials (mutually exclusive with `GOOGLE_CLIENT_SECRET_JSON`) |
+| `GOOGLE_CLIENT_SECRET_JSON` | Alternative | Raw Google Cloud Console `"web"` JSON string |
+| `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` | When `oidc` | Generic OIDC provider configuration |
+| `SERVER_NAME` | No | `"MCP Server"` (shown on consent & error pages) |
+| `SCOPES` | No | Comma- or space-separated MCP scopes (decoupled from upstream OIDC scopes) |
+| `CONSENT_SCREEN` | No | `always` (default) \| `auto` \| `never` |
+| `ALLOWED_EMAILS` | Conditional | Comma-separated email allowlist (when no custom `policy` is passed) |
+| `ALLOWED_SUBS` | No | Comma-separated immutable upstream `subject` IDs to pin |
+| `ACCESS_TOKEN_TTL` | No | `3600`s (bounds `60`-`86400`) |
+| `REFRESH_TOKEN_TTL` | No | `2592000`s / 30d (bounds `300`-`7776000`) |
+| `REFRESH_GRACE_SECONDS` | No | `60`s (bounds `0`-`300`) |
+| `MAX_SESSION_DAYS` | No | `90` days (positive integer) |
+| `CIMD`, `DCR` | No | `true` / `true` |
+| `CIMD_ALLOWED_HOSTS` | No | Comma-separated CIMD hostname allowlist |
+| `ALLOWED_REDIRECT_URIS` | No | Extra exact callback URLs (for example per-user Gemini relay URLs) |
 | `EXTRA_REDIRECT_PREFIXES` | No | Extra callback URL prefixes |
-| `MAX_SESSION_DAYS` | No | Days before a full sign-in is needed again. Default: 90 |
-| `CIMD`, `DCR` | No | Set to `false` to turn off one way of registering clients |
-| `CIMD_ALLOWED_HOSTS` | No | Limits which hosts may serve client metadata |
-| `REFRESH_STORE` | No | `memory` (default) or `firestore` |
-| `FIRESTORE_PROJECT` | For Firestore | Defaults to `GOOGLE_CLOUD_PROJECT` |
-| `FIRESTORE_DATABASE` | No | Default: `(default)` |
-| `FIRESTORE_COLLECTION` | No | Default: `<app_id>_refresh_families` |
+| `REFRESH_STORE` | Yes on HTTPS / Cloud Run | `memory` (loopback default only) \| `firestore` \| `stateless` |
+| `FIRESTORE_PROJECT` | When `firestore` | Falls back to `GOOGLE_CLOUD_PROJECT` |
+| `FIRESTORE_DATABASE` | No | `(default)` |
+| `FIRESTORE_COLLECTION` | No | `mcp_auth_refresh_families` |
 
-On Cloud Run, use `firestore`. With `memory`, most clients must sign in again after a restart.
+Generate a signing key with:
 
-Don't change `app_id` or `SIGNING_KEY` on a running server unless you want to sign everyone out.
+```bash
+python -c "import secrets; print(secrets.token_urlsafe(48))"
+```
+
+## Documentation
+
+- [Custom Providers, Generic OIDC & SQL Refresh Stores](docs/providers-and-stores.md)
+- [Cloud Run, Co-Hosted Django/IAP Deployment & Migration Checklist](docs/deployment-and-migration.md)
+- [Live-Client Compatibility Matrix & Release Checklist](docs/client-compatibility.md)
+- [Runnable Hello World Demo](examples/hello_world/README.md)
+- [Full Requirements Specification](docs/requirements.md)
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).

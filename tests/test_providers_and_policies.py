@@ -1,0 +1,322 @@
+"""Tests for Identity, GoogleIdentityProvider, OIDCIdentityProvider, and AccessPolicy."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import httpx
+import jwt
+import pytest
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from jwt.algorithms import ECAlgorithm, RSAAlgorithm
+
+from altissimo.mcp_auth import (
+    AllOf,
+    AllowAll,
+    AllowDomains,
+    AllowEmails,
+    AnyOf,
+    CallablePolicy,
+    GoogleIdentityProvider,
+    Identity,
+    IdentityVerificationError,
+    OIDCIdentityProvider,
+    PolicyDecision,
+)
+from altissimo.mcp_auth.google import GoogleAccessDeniedError
+from altissimo.mcp_auth.testing import assert_identity_provider_contract
+
+
+def _rsa_jwk_pair(kid: str) -> tuple[Any, dict[str, Any]]:
+    priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    jwk = json.loads(RSAAlgorithm.to_jwk(priv.public_key()))
+    jwk["kid"] = kid
+    jwk["use"] = "sig"
+    jwk["alg"] = "RS256"
+    return priv, jwk
+
+
+def _ec_jwk_pair(kid: str) -> tuple[Any, dict[str, Any]]:
+    priv = ec.generate_private_key(ec.SECP256R1())
+    jwk = json.loads(ECAlgorithm.to_jwk(priv.public_key()))
+    jwk["kid"] = kid
+    jwk["use"] = "sig"
+    jwk["alg"] = "ES256"
+    return priv, jwk
+
+
+def test_identity_normalization_and_immutability():
+    ident = Identity(
+        provider="google",
+        subject="sub-123",
+        email="  Alice@Example.COM  ",
+        email_verified=True,
+        name=" Alice ",
+        domain=" Example.COM ",
+        claims={"roles": ["admin"]},
+    )
+    assert ident.email == "alice@example.com"
+    assert ident.domain == "example.com"
+    assert ident.name == "Alice"
+    assert ident.email_verified is True
+    claims_any: Any = ident.claims
+    with pytest.raises(TypeError):
+        claims_any["roles"] = []
+
+    non_bool_verified: Any = "true"
+    blank = Identity(provider="oidc", subject="u2", email="   ", email_verified=non_bool_verified)
+    assert blank.email is None
+    assert blank.email_verified is False
+
+
+async def test_google_identity_provider_pkce_nonce_hd_and_contract(tmp_path):
+    captured_token_forms: list[str] = []
+
+    def token_handler(request: httpx.Request) -> httpx.Response:
+        captured_token_forms.append(request.content.decode("utf-8"))
+        if "code=bad-code" in request.content.decode("utf-8"):
+            return httpx.Response(400, json={"error": "invalid_grant"})
+        return httpx.Response(200, json={"id_token": "fake-google-id-token"})
+
+    claims_to_return: dict[str, Any] = {
+        "iss": "https://accounts.google.com",
+        "sub": "google-sub-42",
+        "email": "User@Example.Org",
+        "email_verified": True,
+        "hd": "example.org",
+        "name": "Org User",
+        "nonce": "test-nonce",
+    }
+
+    secret_file = tmp_path / "client_secret.json"
+    secret_file.write_text(json.dumps({"web": {"client_id": "g-cid", "client_secret": "g-csec"}}), encoding="utf-8")
+
+    provider = GoogleIdentityProvider.from_client_secret_json(
+        secret_file,
+        hosted_domain="example.org",
+        enforce_hd_for_domains=["example.org"],
+        verify_id_token=lambda _tok, _aud: dict(claims_to_return),
+        transport=httpx.MockTransport(token_handler),
+    )
+    assert provider.name == "google"
+
+    ident = await assert_identity_provider_contract(
+        provider,
+        valid_code="good-code",
+        invalid_code="bad-code",
+        nonce="test-nonce",
+    )
+    assert ident.subject == "google-sub-42"
+    assert ident.email == "user@example.org"
+    assert ident.domain == "example.org"
+    assert any("code_verifier=test-verifier" in form for form in captured_token_forms)
+
+    # Consumer Google account spoofing @example.org without hd is denied!
+    claims_to_return["hd"] = None
+    with pytest.raises(GoogleAccessDeniedError, match="Workspace domain"):
+        await provider.exchange_code(
+            code="good-code", redirect_uri="https://mcp.example.com/oauth/google/callback", nonce="test-nonce"
+        )
+
+    # External @gmail.com collaborator is NOT blocked by enforce_hd_for_domains=["example.org"]!
+    claims_to_return["email"] = "collab@gmail.com"
+    claims_to_return["hd"] = None
+    ext = await provider.exchange_code(
+        code="good-code",
+        redirect_uri="https://mcp.example.com/oauth/google/callback",
+        nonce="test-nonce",
+    )
+    assert ext.email == "collab@gmail.com"
+    assert ext.domain is None
+
+    # Unverified email is denied.
+    claims_to_return["email_verified"] = False
+    with pytest.raises(GoogleAccessDeniedError, match="not verified"):
+        await provider.exchange_code(
+            code="good-code",
+            redirect_uri="https://mcp.example.com/oauth/google/callback",
+            nonce="test-nonce",
+        )
+
+    # Wrong nonce is rejected.
+    claims_to_return["email_verified"] = True
+    with pytest.raises(IdentityVerificationError, match="nonce"):
+        await provider.exchange_code(
+            code="good-code",
+            redirect_uri="https://mcp.example.com/oauth/google/callback",
+            nonce="different-nonce",
+        )
+
+
+async def test_oidc_provider_full_core_validation_jwks_rotation_and_entra_email_verified():
+    issuer = "https://idp.example.com"
+    now = [1_700_000_000.0]
+    rsa_priv1, rsa_jwk1 = _rsa_jwk_pair("kid-1")
+    ec_priv2, ec_jwk2 = _ec_jwk_pair("kid-2")
+    active_jwks = [[rsa_jwk1]]
+    jwks_fetches = [0]
+    next_id_token = [""]
+
+    def idp_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == f"{issuer}/.well-known/openid-configuration":
+            return httpx.Response(
+                200,
+                json={
+                    "issuer": issuer,
+                    "authorization_endpoint": f"{issuer}/oauth2/authorize",
+                    "token_endpoint": f"{issuer}/oauth2/token",
+                    "jwks_uri": f"{issuer}/oauth2/jwks",
+                },
+            )
+        if url == f"{issuer}/oauth2/jwks":
+            jwks_fetches[0] += 1
+            return httpx.Response(200, json={"keys": list(active_jwks[0])})
+        if url == f"{issuer}/oauth2/token":
+            if "code=invalid" in request.content.decode("utf-8"):
+                return httpx.Response(400, json={"error": "invalid_grant"})
+            return httpx.Response(200, json={"id_token": next_id_token[0]})
+        return httpx.Response(404)
+
+    # Reject symmetric/none algorithms at construction.
+    with pytest.raises(ValueError, match="asymmetric"):
+        OIDCIdentityProvider(issuer_url=issuer, client_id="c1", allowed_algorithms=["HS256"])
+    with pytest.raises(ValueError, match="asymmetric"):
+        OIDCIdentityProvider(issuer_url=issuer, client_id="c1", allowed_algorithms=["none"])
+    with pytest.raises(ValueError, match="https://"):
+        OIDCIdentityProvider(issuer_url="http://idp.example.com", client_id="c1")
+
+    provider = OIDCIdentityProvider(
+        issuer_url=issuer,
+        client_id="mcp-client-1",
+        client_secret="oidc-secret",
+        jwks_refresh_min_interval_seconds=30.0,
+        transport=httpx.MockTransport(idp_handler),
+        clock=lambda: now[0],
+    )
+
+    def mint(claims: dict[str, Any], *, priv: Any = rsa_priv1, alg: str = "RS256", kid: str = "kid-1") -> str:
+        return jwt.encode(claims, priv, algorithm=alg, headers={"kid": kid})
+
+    base_claims = {
+        "iss": issuer,
+        "sub": "oidc-sub-1",
+        "aud": "mcp-client-1",
+        "exp": int(now[0]) + 600,
+        "iat": int(now[0]),
+        "nonce": "test-nonce",
+        "email": "Bob@Corp.Example",
+        "email_verified": True,
+        "name": "Bob",
+    }
+    next_id_token[0] = mint(base_claims)
+    ident = await assert_identity_provider_contract(
+        provider,
+        valid_code="ok-code",
+        invalid_code="invalid",
+        nonce="test-nonce",
+    )
+    assert ident.email == "bob@corp.example"
+    assert ident.email_verified is True
+    assert jwks_fetches[0] == 1
+
+    # Unknown kid triggers rate-limited JWKS refresh: within 30s does NOT refetch.
+    active_jwks[0] = [rsa_jwk1, ec_jwk2]
+    next_id_token[0] = mint(base_claims, priv=ec_priv2, alg="ES256", kid="kid-2")
+    with pytest.raises(IdentityVerificationError, match="No matching OIDC signing key"):
+        await provider.exchange_code(
+            code="ok", redirect_uri="https://mcp.example.com/oauth/oidc/callback", nonce="test-nonce"
+        )
+    assert jwks_fetches[0] == 1
+
+    # After 30s cooldown, unknown kid refreshes JWKS and verifies ES256 token!
+    now[0] += 35.0
+    rotated_ident = await provider.exchange_code(
+        code="ok", redirect_uri="https://mcp.example.com/oauth/oidc/callback", nonce="test-nonce"
+    )
+    assert rotated_ident.subject == "oidc-sub-1"
+    assert jwks_fetches[0] == 2
+
+    # Multi-aud requires matching azp.
+    next_id_token[0] = mint({**base_claims, "aud": ["mcp-client-1", "other-app"]})
+    with pytest.raises(IdentityVerificationError, match="azp"):
+        await provider.exchange_code(
+            code="ok", redirect_uri="https://mcp.example.com/oauth/oidc/callback", nonce="test-nonce"
+        )
+
+    next_id_token[0] = mint({**base_claims, "aud": ["mcp-client-1", "other-app"], "azp": "mcp-client-1"})
+    multi_aud_ok = await provider.exchange_code(
+        code="ok", redirect_uri="https://mcp.example.com/oauth/oidc/callback", nonce="test-nonce"
+    )
+    assert multi_aud_ok.subject == "oidc-sub-1"
+
+    # Reject alg=HS256, expired exp, future iat, wrong iss, wrong nonce.
+    next_id_token[0] = jwt.encode(base_claims, "s" * 40, algorithm="HS256")
+    with pytest.raises(IdentityVerificationError, match="Disallowed"):
+        await provider.exchange_code(
+            code="ok", redirect_uri="https://mcp.example.com/oauth/oidc/callback", nonce="test-nonce"
+        )
+
+    for bad_override, match in [
+        ({"exp": int(now[0]) - 120}, "expired"),
+        ({"iat": int(now[0]) + 120}, "future iat"),
+        ({"iss": "https://evil.example.com"}, "issuer"),
+        ({"nonce": "wrong-nonce"}, "nonce"),
+        ({"aud": "wrong-client"}, "audience"),
+    ]:
+        next_id_token[0] = mint({**base_claims, **bad_override})
+        with pytest.raises(IdentityVerificationError, match=match):
+            await provider.exchange_code(
+                code="ok", redirect_uri="https://mcp.example.com/oauth/oidc/callback", nonce="test-nonce"
+            )
+
+    # Entra ID style: missing email_verified or string "true" MUST map to email_verified=False!
+    entra_claims = {k: v for k, v in base_claims.items() if k != "email_verified"} | {"oid": "o-1", "tid": "t-1"}
+    next_id_token[0] = mint(entra_claims)
+    entra_ident = await provider.exchange_code(
+        code="ok", redirect_uri="https://mcp.example.com/oauth/oidc/callback", nonce="test-nonce"
+    )
+    assert entra_ident.email_verified is False
+    assert entra_ident.claims["oid"] == "o-1"
+    assert entra_ident.claims["tid"] == "t-1"
+
+
+async def test_access_policies_and_combinators():
+    verified = Identity(
+        provider="google", subject="sub-1", email="alice@example.com", email_verified=True, domain="example.com"
+    )
+    unverified = Identity(provider="oidc", subject="sub-2", email="alice@example.com", email_verified=False)
+    consumer = Identity(provider="google", subject="sub-3", email="alice@example.com", email_verified=True, domain=None)
+
+    assert (await AllowAll().check_sign_in(verified)).allowed is True
+    assert (await AllowAll().check_sign_in(unverified)).allowed is False
+    assert (await AllowAll(require_verified_email=False).check_sign_in(unverified)).allowed is True
+
+    em = AllowEmails(["Alice@Example.com"], allowed_subs=["sub-1"])
+    assert (await em.check_access(verified)).allowed is True
+    assert (await em.check_access(consumer)).allowed is False
+    assert (await em.check_access(unverified)).allowed is False
+    assert em.should_log_unpinned_subject is False
+    assert AllowEmails(["alice@example.com"]).should_log_unpinned_subject is True
+
+    dom = AllowDomains(["example.com"], require_matching_hd=True)
+    assert (await dom.check_sign_in(verified)).allowed is True
+    assert (await dom.check_sign_in(consumer)).allowed is False
+    assert (await AllowDomains(["example.com"], require_matching_hd=False).check_sign_in(consumer)).allowed is True
+
+    # Combinators (& / |) merge extra_claims and intersect scopes.
+    p1 = CallablePolicy(lambda _i: PolicyDecision(allowed=True, scopes=("a", "b"), extra_claims={"k1": 1}))
+    p2 = CallablePolicy(lambda _i: PolicyDecision(allowed=True, scopes=("b", "c"), extra_claims={"k2": 2}))
+    combined = p1 & p2
+    assert isinstance(combined, AllOf)
+    res = await combined.check_sign_in(verified)
+    assert res.allowed is True
+    assert res.scopes == ("b",)
+    assert dict(res.extra_claims or {}) == {"k1": 1, "k2": 2}
+
+    either = AllowEmails(["other@example.com"]) | p2
+    assert isinstance(either, AnyOf)
+    res_or = await either.check_sign_in(verified)
+    assert res_or.allowed is True
+    assert dict(res_or.extra_claims or {}) == {"k2": 2}
