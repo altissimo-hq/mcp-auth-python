@@ -217,6 +217,11 @@ class CallablePolicy(_CombinablePolicy):
     Synchronous callables are executed via the configured ``MCPAuth(sync_runner=...)``
     (defaulting to ``anyio.to_thread.run_sync``) and never run directly on the event loop.
 
+    When returning ``PolicyDecision(allowed=False, reason=...)``, note that ``reason`` is sent to
+    the OAuth client as ``error_description`` (on sign-in ``access_denied`` redirects and refresh
+    ``invalid_grant`` responses) and may be shown to the person signing in. Log internal lookup
+    details yourself and keep ``reason`` safe and user-facing (or omit it for the default message).
+
     Args:
         fn: Callable evaluated on sign-in (and on refresh unless ``on_refresh`` is specified).
         on_refresh: Optional callable for refresh checks; defaults to ``fn``. Pass ``None`` to

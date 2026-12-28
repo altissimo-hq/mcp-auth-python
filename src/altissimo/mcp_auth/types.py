@@ -111,7 +111,10 @@ class PolicyDecision:
 
     Args:
         allowed: Whether the identity is permitted.
-        reason: Optional safe user-facing reason returned on denial.
+        reason: Optional user-facing denial message sent to the OAuth client as ``error_description``
+            (on the ``access_denied`` sign-in redirect and ``invalid_grant`` refresh response) and
+            potentially displayed to the person signing in. Write it for the end user and log any
+            internal cause separately; leave ``None`` to use the server's default message.
         scopes: Optional scope subset granted to this caller; intersected with requested scopes.
             ``None`` leaves requested scopes unchanged.
         extra_claims: Optional small JSON-serializable claims added to issued access tokens

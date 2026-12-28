@@ -12,10 +12,10 @@ During `0.x`, pin to the minor series:
 
 ```bash
 # Core install (OIDC + custom providers; no google-auth dependency)
-pip install "altissimo-mcp-auth>=0.1,<0.2"
+pip install "altissimo-mcp-auth>=0.2,<0.3"
 
 # With GoogleIdentityProvider and Cloud Firestore ADC support
-pip install "altissimo-mcp-auth[google]>=0.1,<0.2"
+pip install "altissimo-mcp-auth[google]>=0.2,<0.3"
 ```
 
 Requires Python 3.11+ and `mcp>=2.4,<3`.

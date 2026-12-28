@@ -42,10 +42,16 @@ def test_hello_world_example_builds_and_serves_health_and_401():
 def test_readme_quickstart_structure():
     """#23: Extract and execute the actual README 5-Minute Quickstart code block."""
     import re
+    import tomllib
 
-    readme = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
-    assert 'pip install "altissimo-mcp-auth>=0.1,<0.2"' in readme
-    assert 'pip install "altissimo-mcp-auth[google]>=0.1,<0.2"' in readme
+    repo_root = Path(__file__).parent.parent
+    pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+    major, minor, *_ = (int(part) for part in pyproject["project"]["version"].split("."))
+    minor_range = f">={major}.{minor},<{major}.{minor + 1}"
+
+    readme = (repo_root / "README.md").read_text(encoding="utf-8")
+    assert f'pip install "altissimo-mcp-auth{minor_range}"' in readme
+    assert f'pip install "altissimo-mcp-auth[google]{minor_range}"' in readme
     assert "current_identity()" in readme
     assert "MCPAuth.from_env" in readme
 

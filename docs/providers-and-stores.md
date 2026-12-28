@@ -116,6 +116,36 @@ def allow_entra_users(ident: Identity) -> bool:
 policy = CallablePolicy(allow_entra_users)
 ```
 
+### Writing `CallablePolicy` & `PolicyDecision.reason`
+
+`PolicyDecision.reason` is **user-facing text sent to the OAuth client**—not an internal log message:
+
+- On **sign-in**, it is sent as `error_description` on the `error=access_denied` redirect back to the client.
+- On **refresh**, it is returned as `error_description` on the `error=invalid_grant` token response.
+
+MCP clients may display `error_description` directly to the person signing in. Never put internal table names, account IDs, lookup failures, or admin notes in `reason`; log internal details on your server (using `email_log_id` instead of raw emails) and return a safe, generic message (or `reason=None` to use the server's default):
+
+```python
+import logging
+from altissimo.mcp_auth import CallablePolicy, Identity, PolicyDecision, email_log_id
+
+logger = logging.getLogger("myapp.mcp")
+
+
+def check_workspace_user(ident: Identity) -> PolicyDecision:
+    user = lookup_user_by_subject_or_email(ident.subject, ident.email)
+    if user is None:
+        logger.info("MCP sign-in denied: no account record for email_hash=%s", email_log_id(ident.email, SIGNING_KEY))
+        return PolicyDecision(allowed=False, reason="This account is not authorized for this server.")
+    if not user.is_active:
+        logger.info("MCP sign-in denied: account disabled for user_id=%s", user.id)
+        return PolicyDecision(allowed=False, reason="This account is not authorized for this server.")
+    return PolicyDecision(allowed=True, extra_claims={"roles": list(user.roles)})
+
+
+policy = CallablePolicy(check_workspace_user)
+```
+
 ### Email Reassignment Note
 
 Applications that key internal users by verified `Identity.email` trust their upstream IdP not to reassign email addresses across people. Where feasible, record `Identity.subject` on first sign-in and resolve returning users by `Identity.subject` first.
