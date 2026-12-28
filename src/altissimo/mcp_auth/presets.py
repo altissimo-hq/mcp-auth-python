@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
-from urllib.parse import ParseResult, unquote, urlparse
+from urllib.parse import SplitResult, unquote, urlsplit
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -38,7 +38,7 @@ class RedirectPreset:
         """Return unique ``scheme://netloc`` origins implied by this preset's HTTPS URLs."""
         seen: list[str] = []
         for raw in (*self.exact_uris, *self.prefixes):
-            parsed = urlparse(raw)
+            parsed = urlsplit(raw)
             if parsed.scheme == "https" and parsed.netloc:
                 origin = f"https://{parsed.netloc.lower()}"
                 if origin not in seen:
@@ -97,7 +97,7 @@ def has_unsafe_path(path: str) -> bool:
     return True
 
 
-def _validate_port(parsed_url: ParseResult) -> bool:
+def _validate_port(parsed_url: SplitResult) -> bool:
     try:
         _ = parsed_url.port
     except ValueError:
@@ -109,7 +109,7 @@ def is_loopback_http_uri(uri: str) -> bool:
     """Return True if ``uri`` is a structurally valid ``http://`` loopback callback URI."""
     if not uri or any(ord(ch) < 32 or ord(ch) == 127 for ch in uri):
         return False
-    parsed = urlparse(uri)
+    parsed = urlsplit(uri)
     if parsed.scheme.lower() != "http":
         return False
     if parsed.hostname not in _LOOPBACK_HOSTS:
@@ -125,7 +125,7 @@ def is_structurally_safe_redirect_uri(uri: str) -> bool:
     """Return True if ``uri`` satisfies structural safety rules (HTTPS or loopback HTTP only)."""
     if not uri or uri != uri.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in uri):
         return False
-    parsed = urlparse(uri)
+    parsed = urlsplit(uri)
     if parsed.fragment or parsed.username is not None or parsed.password is not None:
         return False
     if "\\" in parsed.netloc or has_unsafe_path(parsed.path):
@@ -146,7 +146,7 @@ def validate_redirect_uri_structure(uri: str) -> str:
             f"Invalid redirect URI {uri!r}: must be a clean https:// URL (or http:// loopback) "
             "without fragments, credentials, backslashes, dot segments, or invalid ports"
         )
-    parsed = urlparse(cleaned)
+    parsed = urlsplit(cleaned)
     base = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}{parsed.path}"
     return f"{base}?{parsed.query}" if parsed.query else base
 
@@ -154,7 +154,7 @@ def validate_redirect_uri_structure(uri: str) -> str:
 def validate_redirect_prefix(prefix: str) -> str:
     """Validate a redirect URI prefix, raising ``ValueError`` if unsafe or containing a query string."""
     cleaned = prefix.strip()
-    parsed = urlparse(cleaned)
+    parsed = urlsplit(cleaned)
     if parsed.query:
         raise ValueError(
             f"Invalid redirect prefix {prefix!r}: query strings are not allowed in prefixes "
@@ -169,7 +169,7 @@ def validate_redirect_prefix(prefix: str) -> str:
 
 
 def _normalize_uri_for_match(uri: str) -> str:
-    parsed = urlparse(uri)
+    parsed = urlsplit(uri)
     base = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}{parsed.path}"
     return f"{base}?{parsed.query}" if parsed.query else base
 
@@ -199,7 +199,7 @@ class RedirectPolicy:
         """Return unique HTTPS origins implied by presets, exact URIs, and prefixes."""
         seen: list[str] = list(self.presets.origins)
         for raw in (*self.allowed_redirect_uris, *self.extra_redirect_prefixes):
-            parsed = urlparse(raw)
+            parsed = urlsplit(raw)
             if parsed.scheme.lower() == "https" and parsed.netloc:
                 origin = f"https://{parsed.netloc.lower()}"
                 if origin not in seen:
@@ -218,13 +218,13 @@ class RedirectPolicy:
         if self.presets.allow_loopback and is_loopback_http_uri(uri):
             return True
 
-        parsed = urlparse(uri)
+        parsed = urlsplit(uri)
         scheme = parsed.scheme.lower()
         netloc = parsed.netloc.lower()
         uri_path = parsed.path
 
         for prefix in self._prefixes:
-            pref_parsed = urlparse(prefix)
+            pref_parsed = urlsplit(prefix)
             if scheme != pref_parsed.scheme.lower() or netloc != pref_parsed.netloc.lower():
                 continue
             pref_path = pref_parsed.path

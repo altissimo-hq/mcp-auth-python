@@ -8,9 +8,11 @@ import json
 import logging
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
-from urllib.parse import parse_qsl, quote, unquote, urlencode, urlparse, urlsplit, urlunparse
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
 
+import anyio
 from mcp.server.transport_security import TransportSecuritySettings
+from starlette.types import Message
 
 from altissimo.mcp_auth.types import PublicPaths
 
@@ -88,6 +90,89 @@ def matches_public_paths(path: str, public_paths: PublicPaths) -> bool:
     return any(path.startswith(prefix) for prefix in public_paths.prefixes)
 
 
+async def _run_combined_lifespan(
+    mcp_app: ASGIApp,
+    fallback_app: ASGIApp,
+    scope: Scope,
+    receive: Receive,
+    send: Send,
+) -> None:
+    mcp_in_tx, mcp_in_rx = anyio.create_memory_object_stream[Message](4)
+    mcp_out_tx, mcp_out_rx = anyio.create_memory_object_stream[Message](4)
+    fb_in_tx, fb_in_rx = anyio.create_memory_object_stream[Message](4)
+    fb_out_tx, fb_out_rx = anyio.create_memory_object_stream[Message](4)
+
+    async def _drive_mcp() -> None:
+        try:
+            await mcp_app(scope, mcp_in_rx.receive, mcp_out_tx.send)
+        except Exception as err:
+            await mcp_out_tx.send({"type": "lifespan.startup.failed", "message": str(err)})
+        finally:
+            await mcp_out_tx.aclose()
+
+    async def _drive_fallback() -> None:
+        sent_any = False
+
+        async def _fb_send(msg: Message) -> None:
+            nonlocal sent_any
+            sent_any = True
+            await fb_out_tx.send(msg)
+
+        try:
+            await fallback_app(scope, fb_in_rx.receive, _fb_send)
+        except Exception as err:
+            if sent_any:
+                await fb_out_tx.send({"type": "lifespan.shutdown.failed", "message": str(err)})
+            else:
+                # Apps without ASGI lifespan support (such as Django's ASGIHandler) raise on lifespan scope.
+                await fb_out_tx.send({"type": "_fallback.unsupported"})
+        else:
+            if not sent_any:
+                await fb_out_tx.send({"type": "_fallback.unsupported"})
+        finally:
+            await fb_out_tx.aclose()
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(_drive_mcp)
+        tg.start_soon(_drive_fallback)
+
+        startup_event = await receive()
+        await mcp_in_tx.send(startup_event)
+        mcp_start = await mcp_out_rx.receive()
+        if mcp_start.get("type") != "lifespan.startup.complete":
+            await fb_in_tx.aclose()
+            await send(mcp_start)
+            return
+
+        await fb_in_tx.send(startup_event)
+        fb_start = await fb_out_rx.receive()
+        fb_supported = fb_start.get("type") == "lifespan.startup.complete"
+        if fb_start.get("type") == "lifespan.startup.failed":
+            await mcp_in_tx.send({"type": "lifespan.shutdown"})
+            await mcp_out_rx.receive()
+            await send(fb_start)
+            return
+
+        await send({"type": "lifespan.startup.complete"})
+
+        shutdown_event = await receive()
+        shutdown_error: Message | None = None
+        if fb_supported:
+            await fb_in_tx.send(shutdown_event)
+            fb_stop = await fb_out_rx.receive()
+            if fb_stop.get("type") == "lifespan.shutdown.failed":
+                shutdown_error = fb_stop
+        else:
+            await fb_in_tx.aclose()
+
+        await mcp_in_tx.send(shutdown_event)
+        mcp_stop = await mcp_out_rx.receive()
+        if shutdown_error is None and mcp_stop.get("type") == "lifespan.shutdown.failed":
+            shutdown_error = mcp_stop
+
+        await send(shutdown_error or {"type": "lifespan.shutdown.complete"})
+
+
 def wrap_asgi(
     fallback_app: ASGIApp,
     mcp_app: ASGIApp | None = None,
@@ -99,9 +184,10 @@ def wrap_asgi(
 ) -> ASGIApp:
     """Co-host an MCP ASGI app alongside an existing ASGI app (such as Django or FastAPI).
 
-    Forwards ASGI lifespan events and MCP/OAuth routes to ``mcp_app`` and all other requests to
-    ``fallback_app``. When ``mcp_app`` is ``None`` (for example local dev without MCP settings),
-    returns ``fallback_app`` directly.
+    Runs ASGI lifespan events for both ``mcp_app`` and ``fallback_app`` (startup: MCP then
+    fallback; shutdown: fallback then MCP), routes MCP/OAuth paths to ``mcp_app``, and sends
+    all other requests to ``fallback_app``. When ``mcp_app`` is ``None``, returns
+    ``fallback_app`` directly.
     """
     if mcp_app is None:
         return fallback_app
@@ -116,7 +202,7 @@ def wrap_asgi(
     async def _dispatch(scope: Scope, receive: Receive, send: Send) -> None:
         scope_type = scope.get("type")
         if scope_type == "lifespan":
-            await mcp_app(scope, receive, send)
+            await _run_combined_lifespan(mcp_app, fallback_app, scope, receive, send)
             return
         if scope_type in ("http", "websocket") and matcher(str(scope.get("path", ""))):
             await mcp_app(scope, receive, send)
@@ -162,10 +248,14 @@ def _set_header(headers: Sequence[tuple[bytes, bytes]], name: bytes, value: byte
     return updated
 
 
+def _is_basic_auth_header(auth_header: str) -> bool:
+    return len(auth_header) >= 6 and auth_header[:6].lower() == "basic "
+
+
 def _decode_basic_header(auth_header: str) -> tuple[str, str] | None:
-    if not auth_header.startswith("Basic "):
+    if not _is_basic_auth_header(auth_header):
         return None
-    raw = auth_header[len("Basic ") :].strip()
+    raw = auth_header[6:].strip()
     if not raw:
         return None
     try:
@@ -204,12 +294,12 @@ async def _send_oauth_error(send: Send, status: int, error: str, description: st
 
 
 def _append_iss_to_redirect(location: str, *, issuer: str) -> str:
-    parsed = urlparse(location)
-    pairs = parse_qsl(parsed.query, keep_blank_values=True)
-    if any(k == "iss" for k, _ in pairs):
+    parsed = urlsplit(location)
+    if any(k == "iss" for k, _ in parse_qsl(parsed.query, keep_blank_values=True)):
         return location
-    pairs.append(("iss", issuer))
-    return urlunparse(parsed._replace(query=urlencode(pairs)))
+    iss_param = urlencode({"iss": issuer})
+    new_query = f"{parsed.query}&{iss_param}" if parsed.query else iss_param
+    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, new_query, parsed.fragment))
 
 
 class OAuthCompatMiddleware:
@@ -360,12 +450,12 @@ class OAuthCompatMiddleware:
         raw_body = b"".join(body_parts)
         sent_body = False
 
-        async def replay_receive() -> dict[str, Any]:
+        async def replay_receive() -> Message:
             nonlocal sent_body
             if not sent_body:
                 sent_body = True
                 return {"type": "http.request", "body": raw_body, "more_body": False}
-            return {"type": "http.request", "body": b"", "more_body": False}
+            return await receive()
 
         status_code = 200
         error_chunks: list[bytes] = []
@@ -426,7 +516,7 @@ class OAuthCompatMiddleware:
         basic_id: str | None = None
         basic_secret: str | None = None
         basic_malformed = False
-        if auth_header.startswith("Basic "):
+        if _is_basic_auth_header(auth_header):
             decoded = _decode_basic_header(auth_header)
             if decoded is None:
                 basic_malformed = True
@@ -507,6 +597,14 @@ class OAuthCompatMiddleware:
         forwarded_body = raw_body
         headers_changed = False
 
+        if _is_basic_auth_header(auth_header) and not auth_header.startswith("Basic "):
+            forwarded_headers = _set_header(
+                forwarded_headers,
+                b"authorization",
+                b"Basic " + auth_header[6:].encode("latin-1"),
+            )
+            headers_changed = True
+
         if (
             client is not None
             and client.token_endpoint_auth_method == "client_secret_basic"
@@ -547,12 +645,12 @@ class OAuthCompatMiddleware:
 
         sent_body = False
 
-        async def replay_receive() -> dict[str, Any]:
+        async def replay_receive() -> Message:
             nonlocal sent_body
             if not sent_body:
                 sent_body = True
                 return {"type": "http.request", "body": forwarded_body, "more_body": False}
-            return {"type": "http.request", "body": b"", "more_body": False}
+            return await receive()
 
         status_code = 200
         error_chunks: list[bytes] = []

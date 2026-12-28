@@ -57,8 +57,11 @@ def _is_public_routable_ip(raw: str) -> bool:
         ip = ipaddress.ip_address(raw)
     except ValueError:
         return False
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        elif ip.is_site_local:
+            return False
     return ip.is_global and not ip.is_multicast and not ip.is_reserved and not ip.is_unspecified
 
 
@@ -257,6 +260,7 @@ class CIMDMetadataFetcher:
         if self._clock() >= entry.expires_at:
             self._cache.pop(client_id, None)
             return False, None
+        self._cache.move_to_end(client_id)
         return True, entry.document
 
     def _cache_set(self, client_id: str, document: CIMDDocument | None, ttl_seconds: int) -> None:
@@ -323,7 +327,6 @@ class CIMDMetadataFetcher:
             addresses = await self._resolve(hostname)
         except Exception:  # never leak resolver error internals
             logger.warning("Rejected CIMD metadata for host=%s reason=dns_resolution_failed", hostname)
-            self._cache_set(client_id, None, _CIMD_FAILURE_TTL_SECONDS)
             return None
 
         if not addresses or not all(_is_public_routable_ip(addr) for addr in addresses):
@@ -331,82 +334,96 @@ class CIMDMetadataFetcher:
             self._cache_set(client_id, None, _CIMD_FAILURE_TTL_SECONDS)
             return None
 
-        pinned_ip = ipaddress.ip_address(addresses[0])
-        if isinstance(pinned_ip, ipaddress.IPv6Address) and pinned_ip.ipv4_mapped is not None:
-            pinned_ip = pinned_ip.ipv4_mapped
-        pinned_host = f"[{pinned_ip}]" if pinned_ip.version == 6 else str(pinned_ip)
-        pinned_url = f"https://{pinned_host}{path_and_query}"
-
-        # Connect directly to the validated IP while preserving Host and TLS SNI to prevent DNS rebinding.
+        # Connect directly to validated IPs while preserving Host and TLS SNI to prevent DNS rebinding.
         body_chunks: list[bytes] = []
         cache_control: str | None = None
-        try:
-            with anyio.fail_after(_CIMD_TIMEOUT_SECONDS):
-                async with httpx.AsyncClient(
-                    transport=self._transport,
-                    follow_redirects=False,
-                    trust_env=False,
-                    timeout=httpx.Timeout(_CIMD_TIMEOUT_SECONDS),
-                ) as http:
-                    req = http.build_request(
-                        "GET",
-                        pinned_url,
-                        headers={
-                            "Host": hostname,
-                            "Accept": "application/json",
-                            "Accept-Encoding": "identity",
-                        },
-                        extensions={"sni_hostname": hostname},
-                    )
-                    async with http.stream(
-                        req.method,
-                        req.url,
-                        headers=req.headers,
-                        extensions=req.extensions,
-                    ) as resp:
-                        if 300 <= resp.status_code < 400:
-                            logger.warning("Rejected CIMD metadata for host=%s reason=redirect_not_allowed", hostname)
-                            self._cache_set(client_id, None, _CIMD_FAILURE_TTL_SECONDS)
-                            return None
-                        if resp.status_code != 200:
-                            logger.warning(
-                                "Rejected CIMD metadata for host=%s reason=http_%d",
-                                hostname,
-                                resp.status_code,
-                            )
-                            self._cache_set(client_id, None, _CIMD_FAILURE_TTL_SECONDS)
-                            return None
-                        content_encoding = resp.headers.get("content-encoding", "").strip().lower()
-                        if content_encoding and content_encoding != "identity":
-                            logger.warning(
-                                "Rejected CIMD metadata for host=%s reason=unsupported_content_encoding",
-                                hostname,
-                            )
-                            self._cache_set(client_id, None, _CIMD_FAILURE_TTL_SECONDS)
-                            return None
-                        content_type = resp.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-                        if content_type != "application/json" and not content_type.endswith("+json"):
-                            logger.warning("Rejected CIMD metadata for host=%s reason=non_json_content_type", hostname)
-                            self._cache_set(client_id, None, _CIMD_FAILURE_TTL_SECONDS)
-                            return None
-                        cache_control = resp.headers.get("cache-control")
-                        total = 0
-                        # Stream raw wire bytes so compressed bodies cannot expand past the cap.
-                        stream_iter = resp.aiter_bytes() if resp.is_stream_consumed else resp.aiter_raw()
-                        async for chunk in stream_iter:
-                            total += len(chunk)
-                            if total > _MAX_CIMD_BODY_BYTES:
-                                logger.warning("Rejected CIMD metadata for host=%s reason=body_too_large", hostname)
+        last_transport_reason: str | None = None
+        fetched = False
+        for raw_addr in addresses:
+            pinned_ip = ipaddress.ip_address(raw_addr)
+            if isinstance(pinned_ip, ipaddress.IPv6Address) and pinned_ip.ipv4_mapped is not None:
+                pinned_ip = pinned_ip.ipv4_mapped
+            pinned_host = f"[{pinned_ip}]" if pinned_ip.version == 6 else str(pinned_ip)
+            pinned_url = f"https://{pinned_host}{path_and_query}"
+            body_chunks = []
+            cache_control = None
+            try:
+                with anyio.fail_after(_CIMD_TIMEOUT_SECONDS):
+                    async with httpx.AsyncClient(
+                        transport=self._transport,
+                        follow_redirects=False,
+                        trust_env=False,
+                        timeout=httpx.Timeout(_CIMD_TIMEOUT_SECONDS),
+                    ) as http:
+                        req = http.build_request(
+                            "GET",
+                            pinned_url,
+                            headers={
+                                "Host": hostname,
+                                "Accept": "application/json",
+                                "Accept-Encoding": "identity",
+                            },
+                            extensions={"sni_hostname": hostname},
+                        )
+                        async with http.stream(
+                            req.method,
+                            req.url,
+                            headers=req.headers,
+                            extensions=req.extensions,
+                        ) as resp:
+                            if 300 <= resp.status_code < 400:
+                                logger.warning(
+                                    "Rejected CIMD metadata for host=%s reason=redirect_not_allowed", hostname
+                                )
                                 self._cache_set(client_id, None, _CIMD_FAILURE_TTL_SECONDS)
                                 return None
-                            body_chunks.append(chunk)
-        except (TimeoutError, httpx.TimeoutException):
-            logger.warning("Rejected CIMD metadata for host=%s reason=timeout", hostname)
-            self._cache_set(client_id, None, _CIMD_FAILURE_TTL_SECONDS)
-            return None
-        except httpx.HTTPError:
-            logger.warning("Rejected CIMD metadata for host=%s reason=fetch_failed", hostname)
-            self._cache_set(client_id, None, _CIMD_FAILURE_TTL_SECONDS)
+                            if resp.status_code != 200:
+                                logger.warning(
+                                    "Rejected CIMD metadata for host=%s reason=http_%d",
+                                    hostname,
+                                    resp.status_code,
+                                )
+                                self._cache_set(client_id, None, _CIMD_FAILURE_TTL_SECONDS)
+                                return None
+                            content_encoding = resp.headers.get("content-encoding", "").strip().lower()
+                            if content_encoding and content_encoding != "identity":
+                                logger.warning(
+                                    "Rejected CIMD metadata for host=%s reason=unsupported_content_encoding",
+                                    hostname,
+                                )
+                                self._cache_set(client_id, None, _CIMD_FAILURE_TTL_SECONDS)
+                                return None
+                            content_type = resp.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                            if content_type != "application/json" and not content_type.endswith("+json"):
+                                logger.warning(
+                                    "Rejected CIMD metadata for host=%s reason=non_json_content_type", hostname
+                                )
+                                self._cache_set(client_id, None, _CIMD_FAILURE_TTL_SECONDS)
+                                return None
+                            cache_control = resp.headers.get("cache-control")
+                            total = 0
+                            # Stream raw wire bytes so compressed bodies cannot expand past the cap.
+                            stream_iter = resp.aiter_bytes() if resp.is_stream_consumed else resp.aiter_raw()
+                            async for chunk in stream_iter:
+                                total += len(chunk)
+                                if total > _MAX_CIMD_BODY_BYTES:
+                                    logger.warning("Rejected CIMD metadata for host=%s reason=body_too_large", hostname)
+                                    self._cache_set(client_id, None, _CIMD_FAILURE_TTL_SECONDS)
+                                    return None
+                                body_chunks.append(chunk)
+                fetched = True
+                break
+            except (TimeoutError, httpx.TimeoutException):
+                last_transport_reason = "timeout"
+            except httpx.HTTPError:
+                last_transport_reason = "fetch_failed"
+
+        if not fetched:
+            logger.warning(
+                "Rejected CIMD metadata for host=%s reason=%s",
+                hostname,
+                last_transport_reason or "fetch_failed",
+            )
             return None
 
         # Never log the response body: it is untrusted remote content.

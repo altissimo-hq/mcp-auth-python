@@ -424,96 +424,120 @@ class FirestoreRefreshTokenStore:
         try:
             async with self._http_client() as http:
                 for attempt in range(self._max_tx_retries):
-                    begin_resp = await http.post(
-                        f"{self._documents_base}:beginTransaction",
-                        headers=headers,
-                        json={"options": {"readWrite": {}}},
-                    )
-                    if begin_resp.status_code != 200:
-                        logger.warning("Firestore beginTransaction failed with HTTP %d", begin_resp.status_code)
-                        raise RefreshTokenStoreError("Failed to start Firestore transaction")
+                    tx: str | None = None
+                    tx_open = False
                     try:
-                        tx = begin_resp.json().get("transaction")
-                    except ValueError as err:
-                        raise RefreshTokenStoreError("Invalid Firestore beginTransaction response") from err
-                    if not isinstance(tx, str) or not tx:
-                        raise RefreshTokenStoreError("Missing transaction ID from Firestore")
-
-                    get_resp = await http.get(doc_url, headers=headers, params={"transaction": tx})
-                    if get_resp.status_code == 404:
-                        await self._rollback(http, headers, tx)
-                        return RefreshRotateResult("unknown")
-                    if get_resp.status_code != 200:
-                        await self._rollback(http, headers, tx)
-                        logger.warning("Firestore document read failed with HTTP %d", get_resp.status_code)
-                        raise RefreshTokenStoreError("Failed to read refresh token family")
-
-                    try:
-                        record = self._decode_fields(get_resp.json().get("fields"))
-                    except (ValueError, RefreshTokenStoreError) as err:
-                        await self._rollback(http, headers, tx)
-                        raise RefreshTokenStoreError("Invalid refresh token family record") from err
-
-                    now = self._clock()
-                    if now >= record.expires_at:
-                        await self._rollback(http, headers, tx)
-                        return RefreshRotateResult("unknown")
-                    if record.revoked:
-                        await self._rollback(http, headers, tx)
-                        return RefreshRotateResult("reused")
-
-                    if record.client_id == client_id and hmac.compare_digest(record.current_jti, presented_jti):
-                        result = RefreshRotateResult("ok", active_jti=new_jti)
-                        updated_fields = self._encode_fields(
-                            client_id=client_id,
-                            current_jti=new_jti,
-                            revoked=False,
-                            expires_at=expires_at,
-                            previous_jti=record.current_jti,
-                            rotated_at=int(now),
+                        begin_resp = await http.post(
+                            f"{self._documents_base}:beginTransaction",
+                            headers=headers,
+                            json={"options": {"readWrite": {}}},
                         )
-                    elif (
-                        record.client_id == client_id
-                        and record.previous_jti is not None
-                        and record.rotated_at is not None
-                        and hmac.compare_digest(record.previous_jti, presented_jti)
-                        and now <= record.rotated_at + self._reuse_grace_seconds
-                    ):
-                        await self._rollback(http, headers, tx)
-                        return RefreshRotateResult("ok", active_jti=record.current_jti)
-                    else:
-                        result = RefreshRotateResult("reused")
-                        updated_fields = self._encode_fields(
-                            client_id=record.client_id,
-                            current_jti=record.current_jti,
-                            revoked=True,
-                            expires_at=record.expires_at,
-                            previous_jti=record.previous_jti,
-                            rotated_at=int(record.rotated_at) if record.rotated_at is not None else None,
-                        )
+                        if begin_resp.status_code in (429, 503):
+                            if attempt + 1 < self._max_tx_retries:
+                                await anyio.sleep(0.02 * (attempt + 1))
+                                continue
+                            logger.warning("Firestore beginTransaction failed with HTTP %d", begin_resp.status_code)
+                            raise RefreshTokenStoreError("Failed to start Firestore transaction")
+                        if begin_resp.status_code != 200:
+                            logger.warning("Firestore beginTransaction failed with HTTP %d", begin_resp.status_code)
+                            raise RefreshTokenStoreError("Failed to start Firestore transaction")
+                        try:
+                            tx = begin_resp.json().get("transaction")
+                        except ValueError as err:
+                            raise RefreshTokenStoreError("Invalid Firestore beginTransaction response") from err
+                        if not isinstance(tx, str) or not tx:
+                            raise RefreshTokenStoreError("Missing transaction ID from Firestore")
+                        tx_open = True
 
-                    commit_resp = await http.post(
-                        f"{self._documents_base}:commit",
-                        headers=headers,
-                        json={
-                            "transaction": tx,
-                            "writes": [
-                                {
-                                    "update": {"name": doc_name, "fields": updated_fields},
-                                    "currentDocument": {"exists": True},
-                                }
-                            ],
-                        },
-                    )
-                    if commit_resp.status_code == 200:
-                        return result
-                    if commit_resp.status_code == 409:
+                        get_resp = await http.get(doc_url, headers=headers, params={"transaction": tx})
+                        if get_resp.status_code == 404:
+                            return RefreshRotateResult("unknown")
+                        if get_resp.status_code in (429, 503) and attempt + 1 < self._max_tx_retries:
+                            await anyio.sleep(0.02 * (attempt + 1))
+                            continue
+                        if get_resp.status_code != 200:
+                            logger.warning("Firestore document read failed with HTTP %d", get_resp.status_code)
+                            raise RefreshTokenStoreError("Failed to read refresh token family")
+
+                        try:
+                            record = self._decode_fields(get_resp.json().get("fields"))
+                        except (ValueError, RefreshTokenStoreError) as err:
+                            raise RefreshTokenStoreError("Invalid refresh token family record") from err
+
+                        now = self._clock()
+                        if now >= record.expires_at:
+                            return RefreshRotateResult("unknown")
+                        if record.revoked:
+                            return RefreshRotateResult("reused")
+
+                        if record.client_id == client_id and hmac.compare_digest(record.current_jti, presented_jti):
+                            result = RefreshRotateResult("ok", active_jti=new_jti)
+                            updated_fields = self._encode_fields(
+                                client_id=client_id,
+                                current_jti=new_jti,
+                                revoked=False,
+                                expires_at=expires_at,
+                                previous_jti=record.current_jti,
+                                rotated_at=int(now),
+                            )
+                        elif (
+                            record.client_id == client_id
+                            and record.previous_jti is not None
+                            and record.rotated_at is not None
+                            and hmac.compare_digest(record.previous_jti, presented_jti)
+                            and now <= record.rotated_at + self._reuse_grace_seconds
+                        ):
+                            return RefreshRotateResult("ok", active_jti=record.current_jti)
+                        else:
+                            result = RefreshRotateResult("reused")
+                            updated_fields = self._encode_fields(
+                                client_id=record.client_id,
+                                current_jti=record.current_jti,
+                                revoked=True,
+                                expires_at=record.expires_at,
+                                previous_jti=record.previous_jti,
+                                rotated_at=int(record.rotated_at) if record.rotated_at is not None else None,
+                            )
+
+                        commit_resp = await http.post(
+                            f"{self._documents_base}:commit",
+                            headers=headers,
+                            json={
+                                "transaction": tx,
+                                "writes": [
+                                    {
+                                        "update": {"name": doc_name, "fields": updated_fields},
+                                        "currentDocument": {"exists": True},
+                                    }
+                                ],
+                            },
+                        )
+                        if commit_resp.status_code == 200:
+                            tx_open = False
+                            return result
+                        if commit_resp.status_code == 409:
+                            tx_open = False
+                            if attempt + 1 < self._max_tx_retries:
+                                await anyio.sleep(0.02 * (attempt + 1))
+                                continue
+                            raise RefreshTokenStoreError("Refresh token rotation aborted due to transaction contention")
+                        if commit_resp.status_code in (429, 503):
+                            if attempt + 1 < self._max_tx_retries:
+                                await anyio.sleep(0.02 * (attempt + 1))
+                                continue
+                            logger.warning("Firestore commit failed with HTTP %d", commit_resp.status_code)
+                            raise RefreshTokenStoreError("Failed to commit refresh token rotation")
+                        logger.warning("Firestore commit failed with HTTP %d", commit_resp.status_code)
+                        raise RefreshTokenStoreError("Failed to commit refresh token rotation")
+                    except httpx.HTTPError as err:
                         if attempt + 1 < self._max_tx_retries:
                             await anyio.sleep(0.02 * (attempt + 1))
                             continue
-                        raise RefreshTokenStoreError("Refresh token rotation aborted due to transaction contention")
-                    logger.warning("Firestore commit failed with HTTP %d", commit_resp.status_code)
-                    raise RefreshTokenStoreError("Failed to commit refresh token rotation")
+                        logger.warning("Firestore rotate_family failed: network error")
+                        raise RefreshTokenStoreError("Failed to rotate refresh token family") from err
+                    finally:
+                        if tx_open and tx is not None:
+                            await self._rollback(http, headers, tx)
         except RefreshTokenStoreError:
             raise
         except httpx.HTTPError as err:
