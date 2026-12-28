@@ -1,12 +1,30 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-12-28)
 
-- Harden CIMD fetch against compressed response bombs (`Accept-Encoding: identity`, raw wire streaming, concurrency cap, singleflight coalescing, IP fallback, true LRU, `fec0::/10` site-local SSRF block).
-- Enforce single-use authorization codes (OAuth 2.1 §4.1.3) and stateful refresh rotation / `/revoke` for all clients including confidential clients.
-- Fix CIMD / scope-less static client `invalid_scope` when server `scopes` are configured, prevent refresh scope widening, enforce single-source `mcp_path`, add OIDC JWKS TTL + JWK `alg` check, run fallback ASGI lifespan in `wrap_asgi`, and return HTTP 503 on `check_access` policy outages.
-- Refine `AnyOf` combinator semantics (skipped hooks abstain; break-glass fallback on outages), support bare `asgiref.sync.sync_to_async` in `sync_runner`, bound store `reuse_grace_seconds` (0-300s), and improve `altissimo.mcp_auth.testing` (explicit assertions, stateful `Mcp-Session-Id`, `auth=` auto-config).
-- Remove unverified `WEB_IDES` preset (`REQ-CLIENT-01`), tighten sdist packaging, and add Python 3.15 + lowest-direct CI coverage.
+### Breaking Changes
+
+- Trimmed internal helpers from `altissimo.mcp_auth.__all__` (`OAuthCompatMiddleware`, `build_transport_security`, `RedirectPolicy`, `is_allowed_redirect_uri`, `MIN_SIGNING_KEY_BYTES`); they remain importable from their respective submodules (`http`, `presets`, `crypto`).
+- Removed the unverified `WEB_IDES` redirect preset (`REQ-CLIENT-01`) and the `GOOGLE = ANTIGRAVITY` alias from `presets.py` and `__all__`.
+- Raised the minimum `pydantic` floor to `>=2.12` (matching `mcp>=2.4`) and declared `anyio>=4.0` explicitly.
+
+### Security & Protocol
+
+- Encrypted authorization codes with AES-256-GCM (`v1.<kid>.<blob>` via `KeyRing.seal_token`/`open_token`), bound `client_id` via SHA-256 digest instead of nesting DCR client JWTs, and capped authorization code size at 4,096 bytes.
+- Enforced single-use authorization codes (OAuth 2.1 §4.1.3) by keying `family_id` to `code_jti` and revoking the family on replay (`FamilyAlreadyExistsError`); tokens are now minted before persisting the family so `TokenSizeError` never leaves an orphan record.
+- Enabled stateful refresh-token rotation and RFC 7009 `/revoke` for all clients (both public and confidential).
+- Hardened CIMD metadata fetching against compressed response bombs (`Accept-Encoding: identity`, raw wire-byte streaming, `anyio.Semaphore` concurrency cap, in-flight singleflight coalescing, multi-IP fallback, true LRU eviction, no negative caching on transient DNS/network errors, and `fec0::/10` site-local SSRF blocking).
+- Added OIDC JWKS cache TTL (`Cache-Control: max-age` clamped 300–86400s) and JWK `alg` validation.
+- Switched redirect URI parsing to `urlsplit` (closing `;params` bypasses), normalized case-insensitive `Basic` auth headers, preserved raw query encoding on RFC 9207 `iss` redirects, forwarded ASGI disconnect events in `replay_receive`, and added Firestore transaction rollback + retry on 503/network errors.
+- Added `SECURITY.md` with private vulnerability reporting instructions.
+
+### Fixes & DX
+
+- Fixed CIMD and scope-less static/DCR client `invalid_scope` failures when server `scopes` are configured, prevented refresh scope widening when initial grants are empty, and enforced a single source of truth for `mcp_path` in `build_http_app`.
+- Forwarded combined ASGI lifespan events to both `mcp_app` and `fallback_app` in `wrap_asgi` (while gracefully tolerating lifespan-less apps such as Django's `ASGIHandler`).
+- Added `ServiceUnavailableMiddleware` so `PolicyUnavailableError` from `check_access` returns HTTP 503 (`temporarily_unavailable`), updated `AnyOf` to ignore skipped `CallablePolicy` hooks and fall back past outages, accepted bare `asgiref.sync.sync_to_async` in `sync_runner`, and bounded `reuse_grace_seconds` (`0..300s`).
+- Improved `altissimo.mcp_auth.testing`: added `__all__`, replaced bare `assert`s so contract suites remain safe under `python -O`, added `OAuthTestClient(app, auth=auth)` auto-config, and added `initialize()` / `Mcp-Session-Id` tracking.
+- Split `server.py` into `config.py`, `pages.py`, `provider.py`, `routes.py`, and the `MCPAuth` facade; tightened sdist contents, added Python 3.15 and `--resolution lowest-direct` CI jobs, disabled build caching on release publish, and enforced tag-version verification.
 
 ## 0.1.0 (2026-12-27)
 
