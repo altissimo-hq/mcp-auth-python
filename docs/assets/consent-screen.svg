@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 390" width="920" height="390" role="img" aria-labelledby="consent-title consent-desc">
+  <title id="consent-title">Zero-JS Consent Screen Preview (CIMD Verified vs DCR Unverified)</title>
+  <desc id="consent-desc">Side-by-side preview of the zero-JavaScript OAuth consent screen rendered by altissimo-mcp-auth for a verified CIMD client and a dynamically registered unverified DCR client.</desc>
+  <defs>
+    <style>
+      .frame { fill: #f8fafc; stroke: #e2e8f0; stroke-width: 1.5; }
+      .header-title { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; font-size: 14px; font-weight: 700; fill: #0f172a; }
+      .header-sub { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10.5px; fill: #64748b; }
+      .tag-cimd { fill: #dcfce7; stroke: #86efac; stroke-width: 1; }
+      .tag-cimd-txt { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; font-size: 10.5px; font-weight: 700; fill: #166534; }
+      .tag-dcr { fill: #dbeafe; stroke: #93c5fd; stroke-width: 1; }
+      .tag-dcr-txt { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; font-size: 10.5px; font-weight: 700; fill: #1e40af; }
+      .card { fill: #ffffff; stroke: #d1d5db; stroke-width: 1.25; }
+      .h1 { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; font-size: 16px; font-weight: 700; fill: #1f2937; }
+      .p { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; font-size: 12px; fill: #1f2937; }
+      .p-bold { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; font-size: 12px; font-weight: 700; fill: #1f2937; }
+      .note { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; font-size: 11px; fill: #4b5563; }
+      .code-bg { fill: #f3f4f6; }
+      .code { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; fill: #1f2937; }
+      .unverified-box { fill: #eff6ff; stroke: #93c5fd; stroke-width: 1; }
+      .unverified-txt { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; font-size: 11px; fill: #1e3a8a; }
+      .unverified-bold { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; font-size: 11px; font-weight: 700; fill: #1e3a8a; }
+      .btn-approve { fill: #111827; stroke: #111827; stroke-width: 1; }
+      .btn-approve-txt { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; font-size: 12px; font-weight: 500; fill: #ffffff; }
+      .btn-deny { fill: #ffffff; stroke: #d1d5db; stroke-width: 1; }
+      .btn-deny-txt { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; font-size: 12px; font-weight: 500; fill: #1f2937; }
+    </style>
+  </defs>
+
+  <!-- Outer container -->
+  <rect x="4" y="4" width="912" height="382" rx="14" class="frame"/>
+
+  <!-- Header bar -->
+  <text x="26" y="32" class="header-title">Built-in Zero-JS Consent Screen</text>
+  <text x="26" y="49" class="header-sub">CSP: default-src 'none'; script-src 'none'; frame-ancestors 'none' · __Host-mcp_auth_* browser binding</text>
+
+  <!-- LEFT PANEL: CIMD Verified Client -->
+  <rect x="26" y="66" width="166" height="22" rx="11" class="tag-cimd"/>
+  <text x="109" y="81" text-anchor="middle" class="tag-cimd-txt">CIMD — Verified Host</text>
+
+  <rect x="26" y="96" width="422" height="270" rx="10" class="card"/>
+  <text x="48" y="128" class="h1">Authorize Hello World MCP</text>
+
+  <text x="48" y="156" class="p">
+    Allow <tspan class="p-bold">Claude</tspan> from verified host
+  </text>
+  <rect x="234" y="143" width="66" height="18" rx="4" class="code-bg"/>
+  <text x="240" y="156" class="code">claude.ai</text>
+  <text x="306" y="156" class="p">to access</text>
+  <text x="48" y="174" class="p">Hello World MCP?</text>
+
+  <text x="48" y="204" class="note">Verified client ID host:</text>
+  <rect x="174" y="191" width="66" height="18" rx="4" class="code-bg"/>
+  <text x="180" y="204" class="code">claude.ai</text>
+
+  <text x="48" y="232" class="note">Callback URL:</text>
+  <rect x="126" y="219" width="276" height="18" rx="4" class="code-bg"/>
+  <text x="132" y="232" class="code">https://claude.ai/api/mcp/auth_callback</text>
+
+  <text x="48" y="264" class="note">Only approve if you personally started this connection.</text>
+  <text x="48" y="280" class="note">Next, you will sign in to confirm your account.</text>
+
+  <rect x="48" y="306" width="144" height="36" rx="6" class="btn-approve"/>
+  <text x="120" y="328" text-anchor="middle" class="btn-approve-txt">Approve &amp; Continue</text>
+  <rect x="202" y="306" width="68" height="36" rx="6" class="btn-deny"/>
+  <text x="236" y="328" text-anchor="middle" class="btn-deny-txt">Deny</text>
+
+  <!-- RIGHT PANEL: DCR Unverified Client -->
+  <rect x="472" y="66" width="196" height="22" rx="11" class="tag-dcr"/>
+  <text x="570" y="81" text-anchor="middle" class="tag-dcr-txt">DCR — Unverified Warning</text>
+
+  <rect x="472" y="96" width="422" height="270" rx="10" class="card"/>
+  <text x="494" y="128" class="h1">Authorize Hello World MCP</text>
+
+  <text x="494" y="154" class="p">
+    Allow an <tspan class="p-bold">unverified client</tspan> redirecting to
+  </text>
+  <rect x="494" y="160" width="132" height="18" rx="4" class="code-bg"/>
+  <text x="500" y="173" class="code">client.example.com</text>
+  <text x="632" y="173" class="p">to access Hello World MCP?</text>
+
+  <!-- Unverified warning banner matching pages.py .unverified -->
+  <rect x="494" y="186" width="378" height="44" rx="6" class="unverified-box"/>
+  <text x="505" y="204" class="unverified-txt">
+    <tspan class="unverified-bold">Unverified client:</tspan> This client registered dynamically.
+  </text>
+  <text x="505" y="220" class="unverified-txt">
+    Verify the callback host <tspan class="code" style="fill:#1e3a8a">client.example.com</tspan> before approving.
+  </text>
+
+  <text x="494" y="248" class="note">Self-reported client name: Custom MCP Client</text>
+
+  <text x="494" y="268" class="note">Callback URL:</text>
+  <rect x="572" y="255" width="234" height="18" rx="4" class="code-bg"/>
+  <text x="578" y="268" class="code">https://client.example.com/callback</text>
+
+  <text x="494" y="292" class="note">Only approve if you personally started this connection.</text>
+
+  <rect x="494" y="306" width="144" height="36" rx="6" class="btn-approve"/>
+  <text x="566" y="328" text-anchor="middle" class="btn-approve-txt">Approve &amp; Continue</text>
+  <rect x="648" y="306" width="68" height="36" rx="6" class="btn-deny"/>
+  <text x="682" y="328" text-anchor="middle" class="btn-deny-txt">Deny</text>
+</svg>

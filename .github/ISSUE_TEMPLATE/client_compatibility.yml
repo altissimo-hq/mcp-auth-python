@@ -1,0 +1,63 @@
+name: Client compatibility report
+description: Report a new MCP client surface or a change in an existing client's OAuth 2.1 behavior
+title: "[Client]: "
+labels: ["client-compatibility"]
+body:
+  - type: markdown
+    attributes:
+      value: >
+        Use this form to report OAuth compatibility findings for an MCP client (new callback URI,
+        CIMD metadata change, DCR behavior, `resource` parameter handling, or refresh rotation).
+        See [docs/client-compatibility.md](https://github.com/altissimo-hq/mcp-auth-python/blob/main/docs/client-compatibility.md)
+        for currently verified clients.
+
+  - type: dropdown
+    id: client-family
+    attributes:
+      label: Client family
+      options:
+        - Claude (Web / Desktop / iOS / Claude Code)
+        - ChatGPT / Codex (Web / Desktop / iOS / CLI)
+        - Antigravity (App / IDE / CLI / Web)
+        - Gemini (Web / Mobile)
+        - Other MCP client
+    validations:
+      required: true
+
+  - type: input
+    id: client-details
+    attributes:
+      label: Client surface, OS, and version
+      placeholder: "e.g. Claude Desktop 1.x on macOS 15"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: registration-mode
+    attributes:
+      label: OAuth client registration mode observed
+      options:
+        - CIMD (Client ID Metadata Document)
+        - DCR (Dynamic Client Registration)
+        - Static client
+        - Unknown
+    validations:
+      required: true
+
+  - type: textarea
+    id: observed-behavior
+    attributes:
+      label: Observed OAuth behavior
+      description: >
+        Include callback URI(s), CIMD `client_id` URL (if applicable), whether RFC 8707 `resource`
+        was sent, HTTP status codes, and any error codes returned (redact all tokens and personal emails).
+    validations:
+      required: true
+
+  - type: input
+    id: package-version
+    attributes:
+      label: altissimo-mcp-auth version
+      placeholder: "e.g. 0.2.2"
+    validations:
+      required: true

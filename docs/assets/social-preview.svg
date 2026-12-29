@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-labelledby="sp-title sp-desc">
+  <title id="sp-title">altissimo-mcp-auth — OAuth 2.1 for remote MCP servers in Python</title>
+  <desc id="sp-desc">GitHub social preview banner for altissimo-mcp-auth: OAuth 2.1 authentication layer (MCP 2025-11-25) for remote Streamable HTTP MCP servers in Python.</desc>
+  <defs>
+    <linearGradient id="bg-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1220"/>
+      <stop offset="55%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#172554"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="78%" cy="48%" r="36%">
+      <stop offset="0%" stop-color="#3b82f6" stop-opacity="0.32"/>
+      <stop offset="60%" stop-color="#2563eb" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#0f172a" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="shield-fill" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1e3a8a" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#0f172a" stop-opacity="0.95"/>
+    </linearGradient>
+    <linearGradient id="shield-stroke" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#60a5fa"/>
+      <stop offset="100%" stop-color="#3b82f6"/>
+    </linearGradient>
+    <pattern id="grid" width="48" height="48" patternUnits="userSpaceOnUse">
+      <path d="M 48 0 L 0 0 0 48" fill="none" stroke="#94a3b8" stroke-opacity="0.06" stroke-width="1"/>
+    </pattern>
+    <style>
+      .eyebrow { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 18px; font-weight: 600; fill: #60a5fa; letter-spacing: 0.08em; }
+      .title { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; font-size: 64px; font-weight: 800; fill: #f8fafc; letter-spacing: -0.02em; }
+      .subtitle { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; font-size: 27px; font-weight: 400; fill: #cbd5e1; }
+      .clients { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; font-size: 18px; font-weight: 500; fill: #94a3b8; }
+      .pill { fill: #1e293b; stroke: #334155; stroke-width: 1.5; }
+      .pill-accent { fill: #172554; stroke: #3b82f6; stroke-width: 1.5; }
+      .pill-text { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 16px; font-weight: 600; fill: #e2e8f0; }
+      .pill-text-accent { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 16px; font-weight: 600; fill: #93c5fd; }
+    </style>
+  </defs>
+
+  <!-- Background -->
+  <rect width="1280" height="640" fill="url(#bg-grad)"/>
+  <rect width="1280" height="640" fill="url(#grid)"/>
+  <rect width="1280" height="640" fill="url(#glow)"/>
+
+  <!-- Subtle frame accent -->
+  <rect x="28" y="28" width="1224" height="584" rx="20" fill="none" stroke="#334155" stroke-opacity="0.45" stroke-width="1.5"/>
+
+  <!-- Left Content -->
+  <text x="92" y="168" class="eyebrow">ALTISSIMO · OPEN SOURCE PYTHON</text>
+  <text x="92" y="246" class="title">altissimo-mcp-auth</text>
+  <text x="92" y="302" class="subtitle">OAuth 2.1 authentication for remote</text>
+  <text x="92" y="338" class="subtitle">Streamable HTTP MCP servers</text>
+
+  <!-- Pill Row -->
+  <rect x="92" y="388" width="184" height="42" rx="21" class="pill-accent"/>
+  <text x="184" y="415" text-anchor="middle" class="pill-text-accent">MCP 2025-11-25</text>
+
+  <rect x="290" y="388" width="172" height="42" rx="21" class="pill"/>
+  <text x="376" y="415" text-anchor="middle" class="pill-text">mcp &gt;=2.4,&lt;3</text>
+
+  <rect x="476" y="388" width="180" height="42" rx="21" class="pill"/>
+  <text x="566" y="415" text-anchor="middle" class="pill-text">OAuth 2.1 + PKCE</text>
+
+  <rect x="670" y="388" width="150" height="42" rx="21" class="pill"/>
+  <text x="745" y="415" text-anchor="middle" class="pill-text">Python 3.11+</text>
+
+  <!-- Footer client support line -->
+  <text x="92" y="516" class="clients">Claude · ChatGPT &amp; Codex · Antigravity · Gemini · Google &amp; Generic OIDC</text>
+  <text x="92" y="546" class="clients" style="fill:#64748b; font-size:16px">github.com/altissimo-hq/mcp-auth-python  ·  Apache-2.0</text>
+
+  <!-- Right Emblem: Shield + Lock + Node Connections -->
+  <g transform="translate(880, 148)">
+    <!-- Subtle concentric rings -->
+    <circle cx="150" cy="160" r="148" fill="none" stroke="#3b82f6" stroke-opacity="0.16" stroke-width="1.5" stroke-dasharray="6 8"/>
+    <circle cx="150" cy="160" r="118" fill="none" stroke="#60a5fa" stroke-opacity="0.22" stroke-width="1.5"/>
+
+    <!-- Orbiting nodes (clients / IdP / store) -->
+    <circle cx="28" cy="90" r="8" fill="#60a5fa"/>
+    <circle cx="272" cy="90" r="8" fill="#34d399"/>
+    <circle cx="272" cy="230" r="8" fill="#fbbf24"/>
+    <circle cx="28" cy="230" r="8" fill="#60a5fa"/>
+
+    <!-- Shield -->
+    <path d="M 150 48 L 236 82 L 236 158 C 236 218 198 258 150 280 C 102 258 64 218 64 158 L 64 82 Z"
+          fill="url(#shield-fill)" stroke="url(#shield-stroke)" stroke-width="4" stroke-linejoin="round"/>
+
+    <!-- Inner shield highlight -->
+    <path d="M 150 66 L 220 94 L 220 156 C 220 206 189 240 150 260 C 111 240 80 206 80 156 L 80 94 Z"
+          fill="none" stroke="#93c5fd" stroke-opacity="0.25" stroke-width="1.5"/>
+
+    <!-- Lock shackle -->
+    <path d="M 124 152 L 124 130 C 124 114 135 104 150 104 C 165 104 176 114 176 130 L 176 152"
+          fill="none" stroke="#93c5fd" stroke-width="7" stroke-linecap="round"/>
+
+    <!-- Lock body -->
+    <rect x="112" y="150" width="76" height="58" rx="10" fill="#2563eb" stroke="#93c5fd" stroke-width="2.5"/>
+
+    <!-- Keyhole -->
+    <circle cx="150" cy="174" r="7" fill="#ffffff"/>
+    <path d="M 147 178 L 153 178 L 155 193 L 145 193 Z" fill="#ffffff"/>
+  </g>
+</svg>

@@ -1,0 +1,154 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 420" width="920" height="420" role="img" aria-labelledby="arch-title arch-desc">
+  <title id="arch-title">altissimo-mcp-auth OAuth 2.1 Architecture</title>
+  <desc id="arch-desc">OAuth 2.1 authentication flow between MCP clients, altissimo-mcp-auth wrapping MCPServer, upstream Google or OIDC identity providers, and a stateful refresh token store.</desc>
+  <defs>
+    <style>
+      .bg { fill: #ffffff; stroke: #e2e8f0; stroke-width: 1.5; }
+      .title { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; font-size: 15px; font-weight: 700; fill: #0f172a; }
+      .subtitle { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; font-size: 11.5px; fill: #64748b; }
+      .box-client { fill: #f8fafc; stroke: #cbd5e1; stroke-width: 1.5; }
+      .box-core { fill: #eff6ff; stroke: #3b82f6; stroke-width: 1.75; }
+      .box-inner { fill: #ffffff; stroke: #bfdbfe; stroke-width: 1.25; }
+      .box-mcp { fill: #0f172a; stroke: #0f172a; stroke-width: 1.5; }
+      .box-idp { fill: #f0fdf4; stroke: #22c55e; stroke-width: 1.5; }
+      .box-store { fill: #fefce8; stroke: #eab308; stroke-width: 1.5; }
+      .h-dark { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; font-size: 13px; font-weight: 700; fill: #0f172a; }
+      .h-blue { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; font-size: 13.5px; font-weight: 700; fill: #1d4ed8; }
+      .h-green { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; font-size: 13px; font-weight: 700; fill: #15803d; }
+      .h-amber { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; font-size: 13px; font-weight: 700; fill: #a16207; }
+      .h-white { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; font-size: 13px; font-weight: 700; fill: #ffffff; }
+      .body { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; font-size: 11px; fill: #334155; }
+      .body-light { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; font-size: 11px; fill: #cbd5e1; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10.5px; fill: #475569; }
+      .mono-light { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10.5px; fill: #93c5fd; }
+      .pill { fill: #e2e8f0; }
+      .pill-text { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; font-size: 10px; font-weight: 600; fill: #334155; }
+      .arrow { stroke: #475569; stroke-width: 1.6; fill: none; }
+      .arrow-blue { stroke: #2563eb; stroke-width: 1.75; fill: none; }
+      .arrow-green { stroke: #16a34a; stroke-width: 1.6; fill: none; }
+      .arrow-amber { stroke: #ca8a04; stroke-width: 1.6; fill: none; }
+      .edge-label { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; font-size: 10px; font-weight: 600; fill: #475569; }
+      .step-badge { fill: #2563eb; }
+      .step-num { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; font-size: 9.5px; font-weight: 700; fill: #ffffff; }
+    </style>
+    <marker id="arr-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#475569"/>
+    </marker>
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arr-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#16a34a"/>
+    </marker>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#ca8a04"/>
+    </marker>
+  </defs>
+
+  <!-- Outer card -->
+  <rect x="4" y="4" width="912" height="412" rx="14" class="bg"/>
+
+  <!-- Header -->
+  <text x="28" y="34" class="title">How altissimo-mcp-auth works</text>
+  <text x="28" y="52" class="subtitle">OAuth 2.1 Authorization Server + Resource Server wrapper for MCP 2025-11-25 (Streamable HTTP)</text>
+
+  <!-- LEFT: MCP Clients -->
+  <rect x="24" y="76" width="190" height="316" rx="10" class="box-client"/>
+  <text x="40" y="102" class="h-dark">MCP Clients</text>
+  <text x="40" y="118" class="subtitle">Browser + OAuth 2.1 PKCE</text>
+
+  <rect x="38" y="134" width="162" height="36" rx="6" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="50" y="150" class="h-dark" style="font-size:11.5px">Claude</text>
+  <text x="50" y="163" class="subtitle" style="font-size:10px">Web · Desktop · iOS · Code</text>
+
+  <rect x="38" y="178" width="162" height="36" rx="6" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="50" y="194" class="h-dark" style="font-size:11.5px">ChatGPT &amp; Codex</text>
+  <text x="50" y="207" class="subtitle" style="font-size:10px">Web · Desktop · iOS · CLI</text>
+
+  <rect x="38" y="222" width="162" height="36" rx="6" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="50" y="238" class="h-dark" style="font-size:11.5px">Antigravity</text>
+  <text x="50" y="251" class="subtitle" style="font-size:10px">App · IDE · CLI (agy)</text>
+
+  <rect x="38" y="266" width="162" height="36" rx="6" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="50" y="282" class="h-dark" style="font-size:11.5px">Gemini &amp; Custom</text>
+  <text x="50" y="295" class="subtitle" style="font-size:10px">Web · iOS · Static / DCR</text>
+
+  <rect x="38" y="316" width="162" height="62" rx="6" fill="#f1f5f9"/>
+  <text x="48" y="334" class="pill-text">Registration &amp; Auth</text>
+  <text x="48" y="350" class="body" style="font-size:10.5px">• CIMD (SSRF DNS-pinned)</text>
+  <text x="48" y="366" class="body" style="font-size:10.5px">• DCR (RFC 7591) · Static</text>
+
+  <!-- CENTER: altissimo-mcp-auth + MCPServer -->
+  <rect x="308" y="76" width="320" height="316" rx="10" class="box-core"/>
+  <text x="326" y="102" class="h-blue">altissimo-mcp-auth</text>
+  <text x="478" y="102" class="mono">MCPAuth + ASGI</text>
+
+  <!-- Inner 1: Discovery & Consent -->
+  <rect x="324" y="116" width="288" height="58" rx="7" class="box-inner"/>
+  <text x="336" y="135" class="h-dark" style="font-size:12px">1. Discovery &amp; Zero-JS Consent</text>
+  <text x="336" y="151" class="mono">/.well-known/oauth-protected-resource</text>
+  <text x="336" y="165" class="body" style="font-size:10.5px">RFC 9728 / 8414 · __Host- cookie · DCR warning</text>
+
+  <!-- Inner 2: Token Broker & Crypto -->
+  <rect x="324" y="184" width="288" height="58" rx="7" class="box-inner"/>
+  <text x="336" y="203" class="h-dark" style="font-size:12px">2. OAuth 2.1 Broker &amp; KeyRing</text>
+  <text x="336" y="219" class="mono">/authorize · /token · /revoke · /register</text>
+  <text x="336" y="233" class="body" style="font-size:10.5px">PKCE S256 · AES-GCM codes · HKDF key rotation</text>
+
+  <!-- Inner 3: Policy Gate -->
+  <rect x="324" y="252" width="288" height="52" rx="7" class="box-inner"/>
+  <text x="336" y="271" class="h-dark" style="font-size:12px">3. AccessPolicy &amp; Bearer Verification</text>
+  <text x="336" y="287" class="body" style="font-size:10.5px">AllowEmails · AllowDomains · CallablePolicy (&amp; / |)</text>
+  <text x="336" y="299" class="body" style="font-size:10px; fill:#64748b">RFC 8707 resource binding · 503 fail-closed on outage</text>
+
+  <!-- Inner 4: Your MCPServer -->
+  <rect x="324" y="314" width="288" height="64" rx="7" class="box-mcp"/>
+  <text x="338" y="335" class="h-white">Your MCPServer (/mcp)</text>
+  <text x="338" y="352" class="mono-light">ident = current_identity()</text>
+  <text x="338" y="368" class="body-light" style="font-size:10.5px">Verified email, immutable subject, scopes &amp; extra claims</text>
+
+  <!-- RIGHT TOP: Upstream IdP -->
+  <rect x="708" y="76" width="188" height="146" rx="10" class="box-idp"/>
+  <text x="724" y="102" class="h-green">Upstream IdP</text>
+  <text x="724" y="118" class="subtitle">IdentityProvider protocol</text>
+
+  <rect x="722" y="130" width="160" height="80" rx="6" fill="#ffffff" stroke="#bbf7d0" stroke-width="1"/>
+  <text x="732" y="148" class="body">• Google OAuth + hd check</text>
+  <text x="732" y="165" class="body">• Generic OIDC (Okta, Auth0,</text>
+  <text x="740" y="179" class="body">Entra, Cognito, Keycloak)</text>
+  <text x="732" y="196" class="body">• Custom IdentityProvider</text>
+
+  <!-- RIGHT BOTTOM: Refresh Store -->
+  <rect x="708" y="244" width="188" height="148" rx="10" class="box-store"/>
+  <text x="724" y="270" class="h-amber">RefreshTokenStore</text>
+  <text x="724" y="286" class="subtitle">Atomic rotation + revocation</text>
+
+  <rect x="722" y="298" width="160" height="82" rx="6" fill="#ffffff" stroke="#fde047" stroke-width="1"/>
+  <text x="732" y="316" class="body">• Cloud Firestore (REST)</text>
+  <text x="732" y="333" class="body">• InMemory (local dev)</text>
+  <text x="732" y="350" class="body">• Custom SQL / Redis store</text>
+  <text x="732" y="368" class="subtitle" style="font-size:10px">Reuse detection + grace window</text>
+
+  <!-- ARROWS: Clients <-> Core -->
+  <!-- Discovery / Consent / OAuth -->
+  <path d="M 214 146 L 304 146" class="arrow" marker-end="url(#arr-slate)" marker-start="url(#arr-slate)"/>
+  <text x="259" y="138" text-anchor="middle" class="edge-label">PRM + Consent</text>
+
+  <!-- Token exchange -->
+  <path d="M 214 212 L 304 212" class="arrow-blue" marker-end="url(#arr-blue)" marker-start="url(#arr-blue)"/>
+  <text x="259" y="204" text-anchor="middle" class="edge-label" style="fill:#1d4ed8">PKCE + JWTs</text>
+
+  <!-- Bearer call to /mcp -->
+  <path d="M 214 344 L 320 344" class="arrow-blue" marker-end="url(#arr-blue)"/>
+  <text x="260" y="335" text-anchor="middle" class="edge-label" style="fill:#1d4ed8">Bearer /mcp</text>
+
+  <!-- ARROWS: Core <-> Upstream IdP -->
+  <path d="M 628 148 L 704 148" class="arrow-green" marker-end="url(#arr-green)" marker-start="url(#arr-green)"/>
+  <text x="666" y="138" text-anchor="middle" class="edge-label" style="fill:#15803d">OIDC</text>
+  <text x="666" y="164" text-anchor="middle" class="subtitle" style="font-size:9.5px">ID Token</text>
+
+  <!-- ARROWS: Core <-> Refresh Store -->
+  <path d="M 628 314 L 704 314" class="arrow-amber" marker-end="url(#arr-amber)" marker-start="url(#arr-amber)"/>
+  <text x="666" y="304" text-anchor="middle" class="edge-label" style="fill:#a16207">Rotate</text>
+  <text x="666" y="330" text-anchor="middle" class="subtitle" style="font-size:9.5px">/ Revoke</text>
+</svg>

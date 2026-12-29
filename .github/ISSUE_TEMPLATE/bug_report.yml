@@ -1,0 +1,73 @@
+name: Bug report
+description: Report a bug or unexpected behavior in altissimo-mcp-auth
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: >
+        If you are reporting a suspected **security vulnerability**, please use
+        [GitHub Private Vulnerability Reporting](https://github.com/altissimo-hq/mcp-auth-python/security/advisories/new)
+        instead of a public issue.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Minimal code snippet, configuration, or HTTP request sequence. Redact all secrets and tokens.
+      render: python
+    validations:
+      required: true
+
+  - type: input
+    id: package-version
+    attributes:
+      label: altissimo-mcp-auth version
+      placeholder: "e.g. 0.2.2"
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Python & mcp SDK versions
+      placeholder: "e.g. Python 3.12, mcp 2.4.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: provider
+    attributes:
+      label: Identity provider
+      options:
+        - GoogleIdentityProvider
+        - OIDCIdentityProvider
+        - Custom IdentityProvider
+    validations:
+      required: true
+
+  - type: dropdown
+    id: store
+    attributes:
+      label: Refresh token store
+      options:
+        - FirestoreRefreshTokenStore
+        - InMemoryRefreshTokenStore
+        - StatelessRefreshTokenStore
+        - Custom RefreshTokenStore
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or stack traces (secrets redacted)
+      render: text
