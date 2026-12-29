@@ -187,15 +187,13 @@ class RedirectPolicy:
 
     @property
     def allowed_origins(self) -> tuple[str, ...]:
-        """Return unique HTTPS origins implied by presets, exact URIs, and prefixes."""
-        seen: list[str] = list(self.presets.origins)
-        for raw in (*self.allowed_redirect_uris, *self.extra_redirect_prefixes):
-            parsed = urlsplit(raw)
-            if parsed.scheme.lower() == "https" and parsed.netloc:
-                origin = f"https://{parsed.netloc.lower()}"
-                if origin not in seen:
-                    seen.append(origin)
-        return tuple(seen)
+        """Return unique HTTPS origins implied by the enabled client ``presets``.
+
+        Origins from ``allowed_redirect_uris`` and ``extra_redirect_prefixes`` are intentionally
+        excluded so per-user shared relay callbacks (such as ``oauth-redirect.googleusercontent.com``)
+        are never added to ``/mcp``'s trusted ``Origin`` allowlist.
+        """
+        return self.presets.origins
 
     def is_allowed(self, uri: str) -> bool:
         """Return True if ``uri`` is structurally safe and matches the configured policy."""

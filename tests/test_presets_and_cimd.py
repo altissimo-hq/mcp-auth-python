@@ -62,6 +62,19 @@ def test_presets_composition_and_defaults():
     assert not claude_only.is_allowed("https://chatgpt.com/connector_platform_oauth_redirect")
 
 
+def test_redirect_policy_allowed_origins_excludes_custom_redirects_and_prefixes():
+    relay_uri = "https://oauth-redirect.googleusercontent.com/r/user-123"
+    policy = RedirectPolicy(
+        allowed_redirect_uris=[relay_uri],
+        extra_redirect_prefixes=["https://relay.example.com/r/"],
+    )
+    assert policy.is_allowed(relay_uri)
+    assert policy.is_allowed("https://relay.example.com/r/abc")
+    assert policy.allowed_origins == DEFAULT_REDIRECT_PRESETS.origins
+    assert "https://oauth-redirect.googleusercontent.com" not in policy.allowed_origins
+    assert "https://relay.example.com" not in policy.allowed_origins
+
+
 @pytest.mark.parametrize(
     "bad_uri",
     [

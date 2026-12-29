@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.2 (2026-12-29)
+
+- Exclude origins from `allowed_redirect_uris` and `extra_redirect_prefixes` from `TransportSecuritySettings.allowed_origins`, so allowlisting per-user shared relay callbacks (such as `oauth-redirect.googleusercontent.com`) never widens `/mcp`'s trusted browser `Origin` allowlist.
+- Accept newline-separated (as well as comma-separated) values in `MCPAuth.from_env` list variables (such as Secret Manager–backed `<PREFIX>ALLOWED_REDIRECT_URIS`).
+- Add `<PREFIX>GOOGLE_ENFORCE_HD_DOMAINS` and `MCPAuth.from_env(..., google_enforce_hd_for_domains=...)` so Google Workspace `hd` enforcement works directly with `from_env`.
+- Document that `PolicyDecision.reason` is user-facing OAuth `error_description` (`#27`) and add the Gemini web per-user relay discovery & reloadable allowlist guide (`#28`).
+
 ## 0.2.1 (2026-12-28)
 
 - Keep previously signed DCR `client_id` JWTs resolvable when `dcr_enabled=False` (`<PREFIX>DCR=false`), so operators can close `POST /register` without breaking already-registered clients while still revoking via `signing_keys` rotation (`#25`).

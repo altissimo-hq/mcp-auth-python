@@ -608,6 +608,7 @@ class MCPAuth:
         required_scopes: Sequence[str] | None = None,
         default_firestore_collection: str = DEFAULT_FIRESTORE_COLLECTION,
         identity_provider: IdentityProvider | None = None,
+        google_enforce_hd_for_domains: Sequence[str] | None = None,
         policy: AccessPolicy | None = None,
         refresh_store: RefreshTokenStore | None = None,
         static_clients: Sequence[StaticClient] = (),
@@ -637,6 +638,8 @@ class MCPAuth:
             required_scopes: Optional required scopes (defaults to ``scopes``).
             default_firestore_collection: Default Firestore collection when ``<prefix>FIRESTORE_COLLECTION`` is unset.
             identity_provider: Optional pre-built ``IdentityProvider`` bypassing env provider lookup.
+            google_enforce_hd_for_domains: Optional Google Workspace domains requiring a matching ``hd``
+                claim on ``GoogleIdentityProvider``, overriding ``<prefix>GOOGLE_ENFORCE_HD_DOMAINS``.
             policy: Optional pre-built ``AccessPolicy`` bypassing ``<prefix>ALLOWED_EMAILS``.
             refresh_store: Optional pre-built ``RefreshTokenStore`` bypassing ``<prefix>REFRESH_STORE``.
             static_clients: Optional operator-configured static OAuth clients.
@@ -672,6 +675,7 @@ class MCPAuth:
             required_scopes=required_scopes,
             default_firestore_collection=default_firestore_collection,
             identity_provider=identity_provider,
+            google_enforce_hd_for_domains=google_enforce_hd_for_domains,
             policy=policy,
             refresh_store=refresh_store,
             static_clients=static_clients,

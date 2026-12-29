@@ -132,7 +132,7 @@ def format_resource_server_url(base_url: str, mcp_path: str) -> str:
 def parse_csv(raw: str | None) -> list[str]:
     if not raw:
         return []
-    return [part.strip() for part in raw.split(",") if part.strip()]
+    return [part.strip() for part in raw.replace("\r\n", "\n").replace("\n", ",").split(",") if part.strip()]
 
 
 def parse_scopes_env(raw: str | None) -> tuple[str, ...]:
@@ -186,6 +186,7 @@ def build_mcp_auth_from_env(
     required_scopes: Sequence[str] | None = None,
     default_firestore_collection: str = DEFAULT_FIRESTORE_COLLECTION,
     identity_provider: IdentityProvider | None = None,
+    google_enforce_hd_for_domains: Sequence[str] | None = None,
     policy: AccessPolicy | None = None,
     refresh_store: RefreshTokenStore | None = None,
     static_clients: Sequence[StaticClient] = (),
@@ -282,10 +283,22 @@ def build_mcp_auth_from_env(
     if identity_provider is not None:
         resolved_provider = identity_provider
     elif provider_kind == "google":
+        enforce_hd = (
+            tuple(google_enforce_hd_for_domains)
+            if google_enforce_hd_for_domains is not None
+            else tuple(parse_csv(source.get(var("GOOGLE_ENFORCE_HD_DOMAINS"))))
+        )
         if raw_google_json:
-            resolved_provider = GoogleIdentityProvider.from_client_secret_json(raw_google_json)
+            resolved_provider = GoogleIdentityProvider.from_client_secret_json(
+                raw_google_json,
+                enforce_hd_for_domains=enforce_hd,
+            )
         else:
-            resolved_provider = GoogleIdentityProvider(client_id=google_id, client_secret=google_secret)
+            resolved_provider = GoogleIdentityProvider(
+                client_id=google_id,
+                client_secret=google_secret,
+                enforce_hd_for_domains=enforce_hd,
+            )
     else:
         resolved_provider = OIDCIdentityProvider(
             issuer_url=oidc_issuer,

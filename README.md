@@ -95,6 +95,7 @@ All names below are prefixed with `prefix` (default `"MCP_"`):
 | `IDENTITY_PROVIDER` | No | `google` (default) \| `oidc` |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | When `google` | Google OAuth Web Client credentials (mutually exclusive with `GOOGLE_CLIENT_SECRET_JSON`) |
 | `GOOGLE_CLIENT_SECRET_JSON` | Alternative | Raw Google Cloud Console `"web"` JSON string |
+| `GOOGLE_ENFORCE_HD_DOMAINS` | No | Comma- or newline-separated Google Workspace domains requiring a matching `hd` claim |
 | `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` | When `oidc` | Generic OIDC provider configuration |
 | `SERVER_NAME` | No | `"MCP Server"` (shown on consent & error pages) |
 | `SCOPES` | No | Comma- or space-separated MCP scopes (decoupled from upstream OIDC scopes) |
@@ -107,7 +108,7 @@ All names below are prefixed with `prefix` (default `"MCP_"`):
 | `MAX_SESSION_DAYS` | No | `90` days (positive integer) |
 | `CIMD`, `DCR` | No | `true` / `true` |
 | `CIMD_ALLOWED_HOSTS` | No | Comma-separated CIMD hostname allowlist |
-| `ALLOWED_REDIRECT_URIS` | No | Extra exact callback URLs (for example per-user Gemini relay URLs) |
+| `ALLOWED_REDIRECT_URIS` | No | Comma- or newline-separated extra exact callback URLs (for example per-user Gemini relay URLs) |
 | `EXTRA_REDIRECT_PREFIXES` | No | Extra callback URL prefixes |
 | `REFRESH_STORE` | Yes on HTTPS / Cloud Run | `memory` (loopback default only) \| `firestore` \| `stateless` |
 | `FIRESTORE_PROJECT` | When `firestore` | Falls back to `GOOGLE_CLOUD_PROJECT` |

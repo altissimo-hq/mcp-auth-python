@@ -19,6 +19,7 @@ from altissimo.mcp_auth import (
     DEFAULT_REDIRECT_PRESETS,
     AllowAll,
     FirestoreRefreshTokenStore,
+    GoogleIdentityProvider,
     InMemoryRefreshTokenStore,
     MCPAuth,
     StatelessRefreshTokenStore,
@@ -406,6 +407,37 @@ def test_from_env_canonical_schema_and_validations():
     fs_custom = MCPAuth.from_env(env=fs_env, default_firestore_collection="custom_refresh_families")
     assert isinstance(fs_custom.refresh_store, FirestoreRefreshTokenStore)
     assert fs_custom.refresh_store.collection == "custom_refresh_families"
+
+    # Newline- and comma-separated list env vars (e.g. Secret Manager multi-line values).
+    multiline_env = {
+        **base_env,
+        "MCP_ALLOWED_EMAILS": "alice@example.com\nbob@example.com, carol@example.com\r\n",
+        "MCP_ALLOWED_REDIRECT_URIS": (
+            "https://oauth-redirect.googleusercontent.com/r/user-1\n"
+            "https://oauth-redirect.googleusercontent.com/r/user-2\r\n"
+            "https://oauth-redirect.googleusercontent.com/r/user-3"
+        ),
+    }
+    multiline_auth = MCPAuth.from_env(env=multiline_env)
+    assert multiline_auth.redirect_policy.is_allowed("https://oauth-redirect.googleusercontent.com/r/user-1")
+    assert multiline_auth.redirect_policy.is_allowed("https://oauth-redirect.googleusercontent.com/r/user-2")
+    assert multiline_auth.redirect_policy.is_allowed("https://oauth-redirect.googleusercontent.com/r/user-3")
+    assert "https://oauth-redirect.googleusercontent.com" not in multiline_auth.redirect_policy.allowed_origins
+
+    # GOOGLE_ENFORCE_HD_DOMAINS wired into both client-id/secret and client-secret-json modes.
+    hd_env = {**base_env, "MCP_GOOGLE_ENFORCE_HD_DOMAINS": "corp.example\npartner.example"}
+    hd_auth = MCPAuth.from_env(env=hd_env)
+    assert isinstance(hd_auth.identity_provider, GoogleIdentityProvider)
+    assert hd_auth.identity_provider.enforce_hd_for_domains == frozenset({"corp.example", "partner.example"})
+
+    hd_json_auth = MCPAuth.from_env(env={**json_env, "MCP_GOOGLE_ENFORCE_HD_DOMAINS": "corp.example"})
+    assert isinstance(hd_json_auth.identity_provider, GoogleIdentityProvider)
+    assert hd_json_auth.identity_provider.enforce_hd_for_domains == frozenset({"corp.example"})
+
+    # Explicit kwarg overrides env var.
+    hd_override = MCPAuth.from_env(env=hd_env, google_enforce_hd_for_domains=["override.example"])
+    assert isinstance(hd_override.identity_provider, GoogleIdentityProvider)
+    assert hd_override.identity_provider.enforce_hd_for_domains == frozenset({"override.example"})
 
 
 def test_anti_requirements_branding_and_shared_relay_exclusion():
